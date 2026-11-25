@@ -1,67 +1,48 @@
-# LINKWIN protocol v1
+﻿# LINKWIN protocol v1 (authoritative)
 
-## WebSocket
+The current repository targets the existing analog MAX9814/PAM8403 hardware. The later INMP441/MAX98357A I2S proposal is not implemented here; do not mix its pins or 16 kHz format into this build.
 
-- URL: `wss://HOST/ws`
-- Port: 443
-- Authorization: `Bearer DEVICE_TOKEN`
-- Text frames: JSON control messages
-- Binary frames: fixed-size audio frames
+- WebSocket URL: `wss://linkwin-wss-1.onrender.com/ws` (host-only form for firmware: `linkwin-wss-1.onrender.com`)
+- Authentication: HTTP `Authorization: Bearer DEVICE_TOKEN` during the WebSocket handshake
+- Text frames: UTF-8 JSON control messages
+- Binary frames: fixed-size little-endian PCM frames
+- One active transmitter per room; sender never receives its own audio
 
-## Registration
+## Control messages
 
-Client sends:
+Register once after every successful connection:
+
 ```json
 {"type":"register","deviceId":"radio-a","room":"default"}
 ```
 
-Server replies:
-```json
-{"type":"registered","deviceId":"radio-a","room":"default"}
-```
+IDs are 1–32 characters matching `[A-Za-z0-9_-]+`. The same device ID cannot be registered twice in one room.
 
-## Heartbeat
+Heartbeat, every 10 seconds:
 
-Client sends every 10 seconds:
 ```json
 {"type":"heartbeat"}
 ```
 
-Server replies:
-```json
-{"type":"heartbeat_ack","at":1730000000000}
-```
+PTT start/stop:
 
-## PTT floor
-
-Request:
 ```json
 {"type":"ptt","state":"start"}
-```
-
-Grant:
-```json
-{"type":"floor","state":"granted"}
-```
-
-Busy:
-```json
-{"type":"floor","state":"busy"}
-```
-
-Release:
-```json
 {"type":"ptt","state":"stop"}
 ```
 
-## Binary audio frame (172 bytes)
+The server replies with `floor/granted`, `floor/busy`, `floor/released`, and broadcasts `floor/free`, `talking`, and `presence` events to room peers. Malformed JSON, invalid identities, unauthorized PTT, invalid frames, and rate-limit violations receive an error and close the connection.
+
+## Binary audio frame
+
+Every frame is exactly **332 bytes** and represents 20 ms of audio:
 
 | Offset | Length | Meaning |
 |---:|---:|---|
 | 0 | 4 | ASCII `LWA1` |
-| 4 | 4 | sequence uint32 little-endian |
-| 8 | 2 | sample count uint16 LE (160) |
-| 10 | 2 | sample rate uint16 LE (8000) |
-| 12 | 320 | 160 signed PCM16 little-endian samples |
+| 4 | 4 | sequence number, unsigned uint32 little-endian |
+| 8 | 2 | sample count, uint16 LE, exactly `160` |
+| 10 | 2 | sample rate, uint16 LE, exactly `8000` |
+| 12 | 320 | 160 signed PCM16 little-endian mono samples |
 
-Server forwards audio only to other registered clients in the same room while the sender owns the PTT floor.
+The relay validates magic, exact size, sample count, and sample rate before forwarding. WSS encrypts transport, but this is not end-to-end encryption: the relay can access audio.

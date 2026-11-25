@@ -1,190 +1,29 @@
-import http from "node:http";
+﻿import http from "node:http";
+import crypto from "node:crypto";
 import { URL } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
-import crypto from "node:crypto";
 
-const PORT = Number(process.env.PORT || 10000);
-const DEVICE_TOKEN = process.env.DEVICE_TOKEN || "";
-const MAX_AUDIO_BYTES = 12 + 160 * 2;
-const HEARTBEAT_TIMEOUT_MS = 45_000;
-const clients = new Map(); // ws -> client state
-const rooms = new Map();   // room -> current floor holder
-
-function json(res, status, body) {
-  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-  res.end(JSON.stringify(body));
+export const PROTOCOL = Object.freeze({name:"LINKWIN/1",magic:"LWA1",headerBytes:12,sampleRate:8000,frameSamples:160,sampleBytes:2,frameDurationMs:20,get frameBytes(){return this.headerBytes+this.frameSamples*this.sampleBytes;}});
+export const DEFAULTS = Object.freeze({port:Number(process.env.PORT||10000),host:"0.0.0.0",deviceToken:process.env.DEVICE_TOKEN||"",heartbeatTimeoutMs:45000,staleSweepMs:5000,maxClients:32,maxControlBytes:1024,maxMessagesPerWindow:120,messageWindowMs:10000});
+const safeEqual=(a,b)=>{const x=Buffer.from(String(a)),y=Buffer.from(String(b));return x.length===y.length&&crypto.timingSafeEqual(x,y);};
+const validIdentity=(v)=>typeof v==="string"&&/^[A-Za-z0-9_-]{1,32}$/.test(v);
+const json=(res,status,body)=>{res.writeHead(status,{"content-type":"application/json; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff"});res.end(JSON.stringify(body));};
+function validateFrame(packet){if(!Buffer.isBuffer(packet)||packet.length!==PROTOCOL.frameBytes)return"invalid_frame_size";if(packet.toString("ascii",0,4)!==PROTOCOL.magic)return"invalid_frame_magic";if(packet.readUInt32LE(4)<0)return"invalid_sequence";if(packet.readUInt16LE(8)!==PROTOCOL.frameSamples)return"invalid_frame_sample_count";if(packet.readUInt16LE(10)!==PROTOCOL.sampleRate)return"invalid_frame_sample_rate";return null;}
+export function createRelayServer(options={}){
+ const config={...DEFAULTS,...options},clients=new Map(),rooms=new Map();let shuttingDown=false;
+ const metrics=()=>({connectedDevices:[...clients.values()].filter(c=>c.registered).length,activeRooms:new Set([...clients.values()].filter(c=>c.registered).map(c=>c.room)).size,activeTalkers:[...rooms.values()].filter(Boolean).length});
+ const server=http.createServer((req,res)=>{const u=new URL(req.url||"/",`http://${req.headers.host||"localhost"}`);if(req.method==="GET"&&(u.pathname==="/"||u.pathname==="/health"))return json(res,200,{ok:true,service:"linkwin-wss-relay",uptimeSeconds:Math.floor(process.uptime()),...metrics(),timestamp:new Date().toISOString()});if(req.method==="GET"&&u.pathname==="/metrics")return json(res,200,metrics());return json(res,404,{ok:false,error:"not_found"});});
+ const wss=new WebSocketServer({noServer:true,maxPayload:Math.max(config.maxControlBytes,PROTOCOL.frameBytes),perMessageDeflate:false});
+ const send=(ws,m)=>{if(ws.readyState!==WebSocket.OPEN)return false;ws.send(JSON.stringify(m));return true;};
+ const notify=(room,m,exclude)=>{for(const [peer,s] of clients)if(peer!==exclude&&s.registered&&s.room===room)send(peer,m);};
+ const release=(ws,reason="released")=>{const s=clients.get(ws);if(!s?.hasFloor)return;s.hasFloor=false;if(rooms.get(s.room)===ws)rooms.delete(s.room);notify(s.room,{type:"floor",state:"free",deviceId:s.deviceId,reason},ws);send(ws,{type:"floor",state:"released",reason});};
+ const error=(ws,code,reason=code)=>{send(ws,{type:"error",code});ws.close(1008,reason);};
+ const remove=(ws,reason="disconnected")=>{const s=clients.get(ws);if(!s)return;release(ws,reason);if(s.registered)notify(s.room,{type:"presence",state:"left",deviceId:s.deviceId},ws);clients.delete(ws);};
+ server.on("upgrade",(req,socket,head)=>{const u=new URL(req.url||"/",`http://${req.headers.host||"localhost"}`);const auth=req.headers.authorization||"",token=auth.startsWith("Bearer ")?auth.slice(7):"";if(shuttingDown||u.pathname!=="/ws"){socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");return socket.destroy();}if(!config.deviceToken||!safeEqual(token,config.deviceToken)){socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");return socket.destroy();}if(clients.size>=config.maxClients){socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");return socket.destroy();}wss.handleUpgrade(req,socket,head,ws=>wss.emit("connection",ws));});
+ wss.on("connection",ws=>{const s={deviceId:"",room:"",registered:false,hasFloor:false,lastSeen:Date.now(),windowStart:Date.now(),messageCount:0};clients.set(ws,s);send(ws,{type:"hello",protocol:PROTOCOL.name,audio:"PCM16LE",sampleRate:PROTOCOL.sampleRate,frameSamples:PROTOCOL.frameSamples,frameBytes:PROTOCOL.frameBytes});ws.on("message",(data,isBinary)=>{const now=Date.now();s.lastSeen=now;if(now-s.windowStart>=config.messageWindowMs){s.windowStart=now;s.messageCount=0;}if(++s.messageCount>config.maxMessagesPerWindow)return error(ws,"rate_limited");if(isBinary){if(!s.registered||!s.hasFloor)return error(ws,"audio_not_permitted");const packet=Buffer.from(data),bad=validateFrame(packet);if(bad)return error(ws,bad);for(const [peer,p] of clients)if(peer!==ws&&p.registered&&p.room===s.room&&peer.readyState===WebSocket.OPEN&&peer.bufferedAmount+packet.length<=PROTOCOL.frameBytes*20)peer.send(packet,{binary:true});return;}if(Buffer.byteLength(data)>config.maxControlBytes)return error(ws,"control_message_too_large");let m;try{m=JSON.parse(data.toString());}catch{return error(ws,"invalid_json");}if(!m||typeof m.type!=="string")return error(ws,"invalid_message");if(m.type==="register"){if(!validIdentity(m.deviceId)||!validIdentity(m.room))return error(ws,"invalid_identity","invalid identity");if(s.registered&&(s.deviceId!==m.deviceId||s.room!==m.room))return error(ws,"registration_immutable");if([...clients.values()].some(o=>o!==s&&o.registered&&o.deviceId===m.deviceId&&o.room===m.room))return error(ws,"duplicate_device");s.deviceId=m.deviceId;s.room=m.room;s.registered=true;send(ws,{type:"registered",deviceId:s.deviceId,room:s.room});notify(s.room,{type:"presence",state:"joined",deviceId:s.deviceId},ws);return;}if(m.type==="heartbeat")return send(ws,{type:"heartbeat_ack",at:now});if(m.type==="ptt"){if(!s.registered||!(["start","stop"].includes(m.state)))return error(ws,"invalid_ptt");if(m.state==="start"){const holder=rooms.get(s.room);if(holder&&holder!==ws)return send(ws,{type:"floor",state:"busy"});rooms.set(s.room,ws);s.hasFloor=true;send(ws,{type:"floor",state:"granted"});notify(s.room,{type:"talking",deviceId:s.deviceId},ws);}else release(ws);return;}return error(ws,"unknown_message");});ws.on("close",()=>remove(ws));ws.on("error",e=>console.error("[ws] client error:",e.message));});
+ const sweep=setInterval(()=>{const now=Date.now();for(const [ws,s] of clients)if(now-s.lastSeen>config.heartbeatTimeoutMs){remove(ws,"heartbeat_timeout");ws.terminate();}},config.staleSweepMs);sweep.unref();
+ async function start(){await new Promise((resolve,reject)=>{server.once("error",reject);server.listen(config.port,config.host,resolve);});const a=server.address();console.log(`[linkwin] HTTP + WSS listening on ${config.host}:${typeof a==="object"?a.port:config.port}`);if(!config.deviceToken)console.warn("[linkwin] WARNING: DEVICE_TOKEN is empty; WS upgrades will be rejected.");return a;}
+ async function close(){shuttingDown=true;clearInterval(sweep);for(const ws of wss.clients)ws.close(1001,"server shutdown");if(server.listening)await new Promise(resolve=>server.close(resolve));}
+ return {server,wss,start,close,metrics,clients,rooms,config};
 }
-
-const server = http.createServer((req, res) => {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-  if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
-    return json(res, 200, {
-      ok: true,
-      service: "linkwin-wss-relay",
-      uptimeSeconds: Math.floor(process.uptime()),
-      connectedDevices: clients.size,
-      activeRooms: rooms.size,
-      timestamp: new Date().toISOString()
-    });
-  }
-  if (req.method === "GET" && url.pathname === "/metrics") {
-    return json(res, 200, {
-      connectedDevices: clients.size,
-      activeRooms: rooms.size,
-      activeTalkers: [...rooms.entries()].filter(([, c]) => c).length
-    });
-  }
-  return json(res, 404, { ok: false, error: "not_found" });
-});
-
-const wss = new WebSocketServer({
-  noServer: true,
-  maxPayload: MAX_AUDIO_BYTES,
-  perMessageDeflate: false
-});
-
-server.on("upgrade", (req, socket, head) => {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-  if (url.pathname !== "/ws") {
-    socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
-    socket.destroy();
-    return;
-  }
-  const auth = req.headers.authorization || "";
-  const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-  if (!DEVICE_TOKEN || !safeEqual(token, DEVICE_TOKEN)) {
-    socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
-    socket.destroy();
-    return;
-  }
-  wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
-});
-
-function safeEqual(a, b) {
-  const aa = Buffer.from(String(a));
-  const bb = Buffer.from(String(b));
-  return aa.length === bb.length && crypto.timingSafeEqual(aa, bb);
-}
-
-function sendJson(ws, value) {
-  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(value));
-}
-
-function releaseFloor(ws, reason = "released") {
-  const state = clients.get(ws);
-  if (!state || !state.hasFloor) return;
-  state.hasFloor = false;
-  if (rooms.get(state.room) === ws) rooms.delete(state.room);
-  for (const [peer, peerState] of clients) {
-    if (peerState.room === state.room && peer !== ws) {
-      sendJson(peer, { type: "floor", state: "free", deviceId: state.deviceId, reason });
-    }
-  }
-  sendJson(ws, { type: "floor", state: "released", reason });
-}
-
-wss.on("connection", (ws) => {
-  const state = {
-    deviceId: "",
-    room: "default",
-    registered: false,
-    hasFloor: false,
-    lastSeen: Date.now()
-  };
-  clients.set(ws, state);
-  sendJson(ws, { type: "hello", protocol: "LINKWIN/1", audio: "PCM16LE", sampleRate: 8000, frameSamples: 160 });
-
-  ws.on("message", (data, isBinary) => {
-    state.lastSeen = Date.now();
-
-    if (isBinary) {
-      if (!state.registered || !state.hasFloor) return;
-      const packet = Buffer.from(data);
-      if (packet.length !== MAX_AUDIO_BYTES || packet.toString("ascii", 0, 4) !== "LWA1") return;
-      // Fixed-size, bounded audio frame; forward only to registered peers in same room.
-      for (const [peer, peerState] of clients) {
-        if (peer !== ws && peerState.registered && peerState.room === state.room && peer.readyState === WebSocket.OPEN) {
-          peer.send(packet, { binary: true });
-        }
-      }
-      return;
-    }
-
-    let message;
-    try { message = JSON.parse(data.toString()); } catch { return; }
-    if (!message || typeof message.type !== "string") return;
-
-    if (message.type === "register") {
-      const id = String(message.deviceId || "").trim();
-      const room = String(message.room || "default").trim();
-      if (!/^[A-Za-z0-9_-]{1,32}$/.test(id) || !/^[A-Za-z0-9_-]{1,32}$/.test(room)) {
-        sendJson(ws, { type: "error", code: "invalid_identity" });
-        ws.close(1008, "invalid identity");
-        return;
-      }
-      state.deviceId = id;
-      state.room = room;
-      state.registered = true;
-      sendJson(ws, { type: "registered", deviceId: id, room });
-      return;
-    }
-
-    if (message.type === "heartbeat") {
-      sendJson(ws, { type: "heartbeat_ack", at: Date.now() });
-      return;
-    }
-
-    if (message.type === "ptt" && state.registered) {
-      if (message.state === "start") {
-        const holder = rooms.get(state.room);
-        if (holder && holder !== ws) {
-          sendJson(ws, { type: "floor", state: "busy" });
-          return;
-        }
-        rooms.set(state.room, ws);
-        state.hasFloor = true;
-        sendJson(ws, { type: "floor", state: "granted" });
-        for (const [peer, peerState] of clients) {
-          if (peer !== ws && peerState.registered && peerState.room === state.room) {
-            sendJson(peer, { type: "talking", deviceId: state.deviceId });
-          }
-        }
-      } else if (message.state === "stop") {
-        releaseFloor(ws);
-      }
-    }
-  });
-
-  ws.on("close", () => {
-    releaseFloor(ws, "disconnected");
-    clients.delete(ws);
-  });
-  ws.on("error", (err) => console.error("[ws] client error:", err.message));
-});
-
-const staleSweep = setInterval(() => {
-  const now = Date.now();
-  for (const [ws, state] of clients) {
-    if (now - state.lastSeen > HEARTBEAT_TIMEOUT_MS) {
-      releaseFloor(ws, "heartbeat_timeout");
-      ws.terminate();
-      clients.delete(ws);
-    }
-  }
-}, 10_000);
-staleSweep.unref();
-
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`[linkwin] HTTP + WSS listening on 0.0.0.0:${PORT}`);
-  if (!DEVICE_TOKEN) console.warn("[linkwin] WARNING: DEVICE_TOKEN is empty; WS upgrades will be rejected.");
-});
-
-function shutdown(signal) {
-  console.log(`[linkwin] ${signal}: closing connections`);
-  clearInterval(staleSweep);
-  for (const ws of wss.clients) ws.close(1001, "server shutdown");
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(1), 25_000).unref();
-}
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("SIGINT", () => shutdown("SIGINT"));
+const isMain=process.argv[1]&&new URL(`file://${process.argv[1].replaceAll("\\","/")}`).href===import.meta.url;if(isMain){const relay=createRelayServer();relay.start().catch(e=>{console.error("[linkwin] startup failed:",e);process.exitCode=1;});const shutdown=signal=>{console.log(`[linkwin] ${signal}: closing connections`);relay.close().finally(()=>process.exit(0));};process.once("SIGTERM",()=>shutdown("SIGTERM"));process.once("SIGINT",()=>shutdown("SIGINT"));}

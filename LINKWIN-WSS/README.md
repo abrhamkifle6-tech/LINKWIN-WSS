@@ -1,5 +1,9 @@
-# LINKWIN WSS PTT prototype
+﻿# LINKWIN WSS PTT
 
-Start with `docs/README.md`. Deployment: `docs/render-deploy.md`. Cron: `docs/cron-job-org.md`. Arduino setup: `docs/firmware-setup.md`.
+LINKWIN is a two-way, half-duplex Wi-Fi walkie-talkie prototype using classic ESP32 analog audio hardware, a Node.js WebSocket relay, and WSS over TCP 443.
 
-This is an initial implementation baseline, not a certified production radio system. Review the known limitations before field use.
+Current hardware profile: MAX9814 microphone on GPIO34, ESP32 DAC GPIO25 to PAM8403, PTT GPIO13 active LOW, red LED GPIO15, green LED GPIO27. Audio is signed PCM16 mono at 8 kHz in 160-sample/20 ms frames. The INMP441/MAX98357A I2S design is a separate, unconfirmed hardware proposal and is not mixed into this firmware.
+
+Start with [docs/README.md](docs/README.md), then [docs/render-deploy.md](docs/render-deploy.md), [docs/protocol.md](docs/protocol.md), and [docs/firmware-setup.md](docs/firmware-setup.md).
+
+Never commit Wi-Fi credentials, `DEVICE_TOKEN`, private keys, or a real deployment-specific certificate if project policy treats it as secret. Render Free can sleep, restart, and impose monthly usage limits; this is not a production availability guarantee.

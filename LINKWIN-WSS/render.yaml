@@ -1,10 +1,10 @@
-services:
+﻿services:
   - type: web
     name: linkwin-wss-relay
     runtime: node
     plan: free
     rootDir: server
-    buildCommand: npm install
+    buildCommand: npm ci
     startCommand: npm start
     healthCheckPath: /health
     envVars:

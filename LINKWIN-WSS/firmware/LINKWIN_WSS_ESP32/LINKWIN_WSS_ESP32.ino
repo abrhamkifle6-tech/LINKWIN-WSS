@@ -1,5 +1,5 @@
-/*
-  LINKWIN WSS PTT firmware — classic ESP32 DevKit V1
+﻿/*
+  LINKWIN WSS PTT firmware â€” classic ESP32 DevKit V1
   Hardware: MAX9814 analog microphone + PAM8403 analog amplifier.
   ESP32 core: 3.3.x (tested API target; compile on your installed 3.3.12).
   Library: WebSockets by Markus Sattler (Links2004), v2.7.2 recommended.
@@ -56,7 +56,9 @@ uint32_t lastHeartbeat = 0;
 uint32_t lastStatus = 0;
 uint32_t nextPlaybackAt = 0;
 int32_t micBaselineQ8 = 2048L * 256;
-uint32_t txFrames = 0, rxFrames = 0, rxDrops = 0;
+uint32_t txFrames = 0, rxFrames = 0, rxDrops = 0, rxLastSequence = 0;
+uint32_t rxGapFrames = 0;
+bool websocketStarted = false;
 
 static bool rootCaConfigured() {
   return ROOT_CA_PEM[0] != '\0' && strstr(ROOT_CA_PEM, "PASTE_") == nullptr;
@@ -80,6 +82,7 @@ void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
     case WStype_CONNECTED:
       wsConnected = true;
+      websocketStarted = true;
       registered = false;
       floorGranted = false;
       Serial.println("[WSS] Connected; registering device");
@@ -95,7 +98,7 @@ void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
       char textBuffer[256];
       size_t copyLength = length < sizeof(textBuffer) - 1 ? length : sizeof(textBuffer) - 1;
       memcpy(textBuffer, payload, copyLength);
-      textBuffer[copyLength] = '\\0';
+      textBuffer[copyLength] = '\0';
       String text(textBuffer);
       if (text.indexOf("\"registered\"") >= 0) {
         registered = true;
@@ -115,6 +118,12 @@ void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
     }
     case WStype_BIN:
       if (length != FRAME_BYTES || memcmp(payload, "LWA1", 4) != 0) break;
+      uint32_t incomingSequence = (uint32_t)payload[4] | ((uint32_t)payload[5] << 8) | ((uint32_t)payload[6] << 16) | ((uint32_t)payload[7] << 24);
+      uint16_t incomingSamples = (uint16_t)payload[8] | ((uint16_t)payload[9] << 8);
+      uint16_t incomingRate = (uint16_t)payload[10] | ((uint16_t)payload[11] << 8);
+      if (incomingSamples != FRAME_SAMPLES || incomingRate != SAMPLE_RATE) break;
+      if (rxFrames > 0 && incomingSequence > rxLastSequence + 1) rxGapFrames += incomingSequence - rxLastSequence - 1;
+      rxLastSequence = incomingSequence;
       for (uint16_t i = 0; i < FRAME_SAMPLES; ++i) {
         const size_t p = HEADER_BYTES + i * 2;
         int16_t sample = (int16_t)((uint16_t)payload[p] | ((uint16_t)payload[p + 1] << 8));
@@ -179,6 +188,12 @@ void captureAndSendFrame() {
   }
 }
 
+void clearPlayback() {
+  noInterrupts();
+  playRead = playWrite;
+  interrupts();
+}
+
 void playbackOneSample() {
   if (pttWasPressed || playRead == playWrite) {
     dacWrite(PIN_DAC, 128);
@@ -210,13 +225,13 @@ void setup() {
 void loop() {
   if (WiFi.status() == WL_CONNECTED) {
     digitalWrite(PIN_GREEN, HIGH);
-    if (!wsConnected && rootCaConfigured()) {
-      static bool started = false;
-      if (!started) { startWebSocket(); started = true; }
+    if (!wsConnected && rootCaConfigured() && !websocketStarted) {
+      startWebSocket();
     }
   } else {
     digitalWrite(PIN_GREEN, LOW);
     wsConnected = false;
+    websocketStarted = false;
     registered = false;
     floorGranted = false;
   }
@@ -228,11 +243,13 @@ void loop() {
 
   if (pressed && !pttWasPressed) {
     pttWasPressed = true;
+    clearPlayback();
     if (registered) sendControl("ptt", "start");
   } else if (!pressed && pttWasPressed) {
     pttWasPressed = false;
     if (registered) sendControl("ptt", "stop");
     floorGranted = false;
+    clearPlayback();
   }
 
   if (wsConnected && registered && pressed && floorGranted) {
@@ -249,9 +266,9 @@ void loop() {
 
   if (millis() - lastStatus >= 3000) {
     lastStatus = millis();
-    Serial.printf("[STATUS] wifi=%d wss=%d registered=%d floor=%d ptt=%d tx=%lu rx=%lu drops=%lu RSSI=%ld\n",
+    Serial.printf("[STATUS] wifi=%d wss=%d registered=%d floor=%d ptt=%d tx=%lu rx=%lu drops=%lu gaps=%lu RSSI=%ld\n",
       WiFi.status() == WL_CONNECTED, wsConnected, registered, floorGranted, pressed,
-      (unsigned long)txFrames, (unsigned long)rxFrames, (unsigned long)rxDrops,
+      (unsigned long)txFrames, (unsigned long)rxFrames, (unsigned long)rxDrops, (unsigned long)rxGapFrames,
       WiFi.status() == WL_CONNECTED ? (long)WiFi.RSSI() : 0L);
   }
 }
