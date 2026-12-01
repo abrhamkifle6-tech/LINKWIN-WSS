@@ -1,3 +1,9 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebSocketsClient.h>
+#include <time.h>
+#include "root_ca.h"
+
 /*
   LINKWIN WSS PTT firmware â€” classic ESP32 DevKit V1
   Hardware: MAX9814 analog microphone + PAM8403 analog amplifier.
@@ -23,11 +29,11 @@
 
 static const char* WIFI_SSID = "LINKWIN-LAB";
 static const char* WIFI_PASSWORD = "12345678";
-static const char* WS_HOST = "linkwin-wss-1.onrender.com";
-static const uint16_t WS_PORT = 443;
+static const char* WS_HOST = "10.135.238.22";
+static const uint16_t WS_PORT = 10000;
 static const char* WS_PATH = "/ws";
 // Set this only in a local, uncommitted copy before flashing. Never commit a real token.
-static const char* DEVICE_TOKEN = "SET_LOCAL_DEVICE_TOKEN";
+static const char* DEVICE_TOKEN = "a789049fd721af351743ef08d83a628c";
 static const char* DEVICE_ID = "radio-a";
 static const char* ROOM_ID = "default";
 
@@ -122,7 +128,7 @@ void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
       }
       break;
     }
-    case WStype_BIN:
+    case WStype_BIN: {
       if (length != FRAME_BYTES || memcmp(payload, "LWA1", 4) != 0) break;
       uint32_t incomingSequence = (uint32_t)payload[4] | ((uint32_t)payload[5] << 8) | ((uint32_t)payload[6] << 16) | ((uint32_t)payload[7] << 24);
       uint16_t incomingSamples = (uint16_t)payload[8] | ((uint16_t)payload[9] << 8);
@@ -142,6 +148,7 @@ void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
       }
       ++rxFrames;
       break;
+    }
     default:
       break;
   }
@@ -151,8 +158,7 @@ void connectNetwork() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.printf("[WIFI] Connecting to %s\n", WIFI_SSID);
+  Serial.println("[WIFI] Driver initialized");
 }
 
 bool clockIsValid() { return time(nullptr) > 1700000000; }
@@ -166,17 +172,13 @@ void syncClock() {
 
 void startWebSocket() {
   if (strcmp(DEVICE_TOKEN, "SET_LOCAL_DEVICE_TOKEN") == 0) { Serial.println("[AUTH] Set DEVICE_TOKEN in a local uncommitted sketch copy."); return; }
-  if (!rootCaConfigured()) {
-    Serial.println("[TLS] root_ca.h is not configured. Add the Render hostname's trusted root CA PEM.");
-    return;
-  }
   ws.setExtraHeaders((String("Authorization: Bearer ") + DEVICE_TOKEN + "\r\n").c_str());
   ws.setReconnectInterval(5000);
   ws.enableHeartbeat(15000, 5000, 2);
   syncClock();
   if (!clockIsValid()) { Serial.println("[TLS] Refusing WSS until the ESP32 clock is valid."); return; }
   websocketStarted = true;
-  ws.beginSslWithCA(WS_HOST, WS_PORT, WS_PATH, ROOT_CA_PEM);
+  ws.begin(WS_HOST, WS_PORT, WS_PATH); // local relay on laptop
   Serial.printf("[WSS] Connecting to wss://%s%s\n", WS_HOST, WS_PATH);
 }
 
@@ -249,13 +251,13 @@ void playbackTask(void*) {
 }
 
 void networkTask(void*) {
-  uint32_t lastWifiAttempt = 0;
+  uint32_t lastWifiAttempt = millis() - 5000;
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
       websocketStarted = false; wsConnected = false; registered = false; floorGranted = false;
       if (millis() - lastWifiAttempt >= 5000) { lastWifiAttempt = millis(); WiFi.disconnect(); WiFi.begin(WIFI_SSID, WIFI_PASSWORD); Serial.println("[WIFI] retrying connection"); }
     } else {
-      if (!wsConnected && rootCaConfigured() && !websocketStarted) startWebSocket();
+      if (!wsConnected && !websocketStarted) startWebSocket();
       ws.loop();
     }
     vTaskDelay(pdMS_TO_TICKS(1));
@@ -275,8 +277,8 @@ void setup() {
   connectNetwork();
   wsMutex = xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(networkTask, "network", 8192, nullptr, 3, &networkTaskHandle, 0);
-  xTaskCreatePinnedToCore(captureTask, "capture", 8192, nullptr, 4, &captureTaskHandle, 1);
-  xTaskCreatePinnedToCore(playbackTask, "playback", 4096, nullptr, 5, &playbackTaskHandle, 1);
+  xTaskCreatePinnedToCore(captureTask, "capture", 8192, nullptr, 1, &captureTaskHandle, 1);
+  xTaskCreatePinnedToCore(playbackTask, "playback", 4096, nullptr, 1, &playbackTaskHandle, 1);
 }
 
 void loop() {

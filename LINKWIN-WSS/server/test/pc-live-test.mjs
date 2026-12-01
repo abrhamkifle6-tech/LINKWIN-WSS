@@ -1,10 +1,10 @@
-﻿import { WebSocket } from "ws";
+import { WebSocket } from "ws";
 
 // Paste the exact DEVICE_TOKEN from Render between the quotes.
 const DEVICE_TOKEN = process.env.DEVICE_TOKEN || "PASTE_RENDER_DEVICE_TOKEN_HERE";
 const HOST = process.env.LINKWIN_HOST || "linkwin-wss-1.onrender.com";
 const URL = `wss://${HOST}/ws`;
-const ROOM = "live-test";
+const ROOM = process.env.LINKWIN_ROOM || "default";
 const FRAME_COUNT = 100;
 const FRAME_INTERVAL_MS = 20;
 const FRAME_BYTES = 332;
