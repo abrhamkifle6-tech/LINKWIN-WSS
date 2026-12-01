@@ -1,4 +1,4 @@
-﻿# LINKWIN protocol v1 (authoritative)
+# LINKWIN protocol v1 (authoritative)
 
 The current repository targets the existing analog MAX9814/PAM8403 hardware. The later INMP441/MAX98357A I2S proposal is not implemented here; do not mix its pins or 16 kHz format into this build.
 
@@ -45,4 +45,4 @@ Every frame is exactly **332 bytes** and represents 20 ms of audio:
 | 10 | 2 | sample rate, uint16 LE, exactly `8000` |
 | 12 | 320 | 160 signed PCM16 little-endian mono samples |
 
-The relay validates magic, exact size, sample count, and sample rate before forwarding. WSS encrypts transport, but this is not end-to-end encryption: the relay can access audio.
+The relay validates magic, exact size, sample count, and sample rate before forwarding, requires an increasing uint32 sequence (with wraparound), and accepts audio only from the registered floor holder. Audio uses an independent token bucket with a 75-frame/second refill rate and a 100-frame burst (normal operation is 50 frames/second); control traffic is limited to 30 messages per 10 seconds. Receiver buffering is bounded, so overloaded receivers may drop frames rather than consume unbounded memory. WSS encrypts transport, but this is not end-to-end encryption: the relay can access audio.

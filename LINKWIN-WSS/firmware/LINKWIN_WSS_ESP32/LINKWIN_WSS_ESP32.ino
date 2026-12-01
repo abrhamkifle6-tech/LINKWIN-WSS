@@ -1,4 +1,4 @@
-﻿/*
+/*
   LINKWIN WSS PTT firmware â€” classic ESP32 DevKit V1
   Hardware: MAX9814 analog microphone + PAM8403 analog amplifier.
   ESP32 core: 3.3.x (tested API target; compile on your installed 3.3.12).
@@ -18,14 +18,16 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebSocketsClient.h>
+#include <time.h>
 #include "root_ca.h"
 
 static const char* WIFI_SSID = "LINKWIN-LAB";
 static const char* WIFI_PASSWORD = "12345678";
-static const char* WS_HOST = "YOUR-SERVICE.onrender.com"; // replace after Render deploy
+static const char* WS_HOST = "linkwin-wss-1.onrender.com";
 static const uint16_t WS_PORT = 443;
 static const char* WS_PATH = "/ws";
-static const char* DEVICE_TOKEN = "REPLACE_WITH_SAME_DEVICE_TOKEN_AS_RENDER";
+// Set this only in a local, uncommitted copy before flashing. Never commit a real token.
+static const char* DEVICE_TOKEN = "SET_LOCAL_DEVICE_TOKEN";
 static const char* DEVICE_ID = "radio-a";
 static const char* ROOM_ID = "default";
 
@@ -42,6 +44,9 @@ constexpr size_t FRAME_BYTES = HEADER_BYTES + FRAME_SAMPLES * 2;
 constexpr size_t PLAYBACK_CAPACITY = 4096;
 
 WebSocketsClient ws;
+SemaphoreHandle_t wsMutex;
+TaskHandle_t networkTaskHandle, captureTaskHandle, playbackTaskHandle;
+portMUX_TYPE playbackMux = portMUX_INITIALIZER_UNLOCKED;
 uint8_t txFrame[FRAME_BYTES];
 int16_t playback[PLAYBACK_CAPACITY];
 volatile uint32_t playWrite = 0;
@@ -65,7 +70,7 @@ static bool rootCaConfigured() {
 }
 
 void sendControl(const char* type, const char* value = nullptr) {
-  if (!wsConnected) return;
+  if (!wsConnected || !wsMutex || xSemaphoreTake(wsMutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
   char msg[192];
   if (strcmp(type, "register") == 0) {
     snprintf(msg, sizeof(msg),
@@ -76,6 +81,7 @@ void sendControl(const char* type, const char* value = nullptr) {
     snprintf(msg, sizeof(msg), "{\"type\":\"heartbeat\"}");
   }
   ws.sendTXT(msg);
+  xSemaphoreGive(wsMutex);
 }
 
 void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
@@ -127,10 +133,12 @@ void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
       for (uint16_t i = 0; i < FRAME_SAMPLES; ++i) {
         const size_t p = HEADER_BYTES + i * 2;
         int16_t sample = (int16_t)((uint16_t)payload[p] | ((uint16_t)payload[p + 1] << 8));
+        portENTER_CRITICAL(&playbackMux);
         uint32_t next = (playWrite + 1) % PLAYBACK_CAPACITY;
-        if (next == playRead) { ++rxDrops; break; }
+        if (next == playRead) { portEXIT_CRITICAL(&playbackMux); ++rxDrops; break; }
         playback[playWrite] = sample;
         playWrite = next;
+        portEXIT_CRITICAL(&playbackMux);
       }
       ++rxFrames;
       break;
@@ -147,7 +155,17 @@ void connectNetwork() {
   Serial.printf("[WIFI] Connecting to %s\n", WIFI_SSID);
 }
 
+bool clockIsValid() { return time(nullptr) > 1700000000; }
+
+void syncClock() {
+  configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+  const uint32_t started = millis();
+  while (!clockIsValid() && millis() - started < 15000) { delay(250); Serial.print("."); }
+  Serial.println(clockIsValid() ? "\n[TLS] NTP clock synchronized" : "\n[TLS] NTP synchronization timed out");
+}
+
 void startWebSocket() {
+  if (strcmp(DEVICE_TOKEN, "SET_LOCAL_DEVICE_TOKEN") == 0) { Serial.println("[AUTH] Set DEVICE_TOKEN in a local uncommitted sketch copy."); return; }
   if (!rootCaConfigured()) {
     Serial.println("[TLS] root_ca.h is not configured. Add the Render hostname's trusted root CA PEM.");
     return;
@@ -155,6 +173,9 @@ void startWebSocket() {
   ws.setExtraHeaders((String("Authorization: Bearer ") + DEVICE_TOKEN + "\r\n").c_str());
   ws.setReconnectInterval(5000);
   ws.enableHeartbeat(15000, 5000, 2);
+  syncClock();
+  if (!clockIsValid()) { Serial.println("[TLS] Refusing WSS until the ESP32 clock is valid."); return; }
+  websocketStarted = true;
   ws.beginSslWithCA(WS_HOST, WS_PORT, WS_PATH, ROOT_CA_PEM);
   Serial.printf("[WSS] Connecting to wss://%s%s\n", WS_HOST, WS_PATH);
 }
@@ -182,31 +203,63 @@ void captureAndSendFrame() {
     txFrame[HEADER_BYTES + i * 2] = u & 0xff;
     txFrame[HEADER_BYTES + i * 2 + 1] = u >> 8;
   }
-  if (ws.sendBIN(txFrame, FRAME_BYTES)) {
+  bool sent = false;
+  if (wsMutex && xSemaphoreTake(wsMutex, pdMS_TO_TICKS(100)) == pdTRUE) { sent = ws.sendBIN(txFrame, FRAME_BYTES); xSemaphoreGive(wsMutex); }
+  if (sent) {
     ++sequenceNo;
     ++txFrames;
   }
 }
 
 void clearPlayback() {
-  noInterrupts();
+  portENTER_CRITICAL(&playbackMux);
   playRead = playWrite;
-  interrupts();
+  portEXIT_CRITICAL(&playbackMux);
 }
 
 void playbackOneSample() {
-  if (pttWasPressed || playRead == playWrite) {
-    dacWrite(PIN_DAC, 128);
-    return;
-  }
+  if (pttWasPressed) { dacWrite(PIN_DAC, 128); return; }
   uint32_t now = micros();
   if ((int32_t)(now - nextPlaybackAt) < 0) return;
   nextPlaybackAt = now + SAMPLE_US;
-  int16_t s = playback[playRead];
-  playRead = (playRead + 1) % PLAYBACK_CAPACITY;
+  portENTER_CRITICAL(&playbackMux);
+  bool empty = playRead == playWrite;
+  int16_t s = empty ? 0 : playback[playRead];
+  if (!empty) playRead = (playRead + 1) % PLAYBACK_CAPACITY;
+  portEXIT_CRITICAL(&playbackMux);
+  if (empty) { dacWrite(PIN_DAC, 128); return; }
   // ESP32 built-in DAC is 8-bit unsigned, centered at 128.
   int32_t dac = 128 + (s >> 8);
   dacWrite(PIN_DAC, (uint8_t)constrain(dac, 0, 255));
+}
+
+void captureTask(void*) {
+  for (;;) {
+    if (WiFi.status() == WL_CONNECTED && wsConnected && registered && floorGranted && pttWasPressed) captureAndSendFrame();
+    else vTaskDelay(pdMS_TO_TICKS(2));
+  }
+}
+
+void playbackTask(void*) {
+  for (;;) {
+    playbackOneSample();
+    delayMicroseconds(SAMPLE_US);
+    taskYIELD();
+  }
+}
+
+void networkTask(void*) {
+  uint32_t lastWifiAttempt = 0;
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) {
+      websocketStarted = false; wsConnected = false; registered = false; floorGranted = false;
+      if (millis() - lastWifiAttempt >= 5000) { lastWifiAttempt = millis(); WiFi.disconnect(); WiFi.begin(WIFI_SSID, WIFI_PASSWORD); Serial.println("[WIFI] retrying connection"); }
+    } else {
+      if (!wsConnected && rootCaConfigured() && !websocketStarted) startWebSocket();
+      ws.loop();
+    }
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
 }
 
 void setup() {
@@ -220,23 +273,14 @@ void setup() {
   Serial.println("\n=== LINKWIN WSS PTT ===");
   Serial.println("[PTT] GPIO13 to GND when pressed");
   connectNetwork();
+  wsMutex = xSemaphoreCreateMutex();
+  xTaskCreatePinnedToCore(networkTask, "network", 8192, nullptr, 3, &networkTaskHandle, 0);
+  xTaskCreatePinnedToCore(captureTask, "capture", 8192, nullptr, 4, &captureTaskHandle, 1);
+  xTaskCreatePinnedToCore(playbackTask, "playback", 4096, nullptr, 5, &playbackTaskHandle, 1);
 }
 
 void loop() {
-  if (WiFi.status() == WL_CONNECTED) {
-    digitalWrite(PIN_GREEN, HIGH);
-    if (!wsConnected && rootCaConfigured() && !websocketStarted) {
-      startWebSocket();
-    }
-  } else {
-    digitalWrite(PIN_GREEN, LOW);
-    wsConnected = false;
-    websocketStarted = false;
-    registered = false;
-    floorGranted = false;
-  }
-
-  ws.loop();
+  digitalWrite(PIN_GREEN, WiFi.status() == WL_CONNECTED ? HIGH : LOW);
 
   bool pressed = digitalRead(PIN_PTT) == LOW;
   digitalWrite(PIN_RED, pressed ? HIGH : LOW);
@@ -262,7 +306,7 @@ void loop() {
     sendControl("heartbeat");
   }
 
-  playbackOneSample();
+  // Audio playback runs on the dedicated playback task.
 
   if (millis() - lastStatus >= 3000) {
     lastStatus = millis();

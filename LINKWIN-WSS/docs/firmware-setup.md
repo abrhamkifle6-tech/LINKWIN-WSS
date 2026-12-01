@@ -1,4 +1,4 @@
-﻿# Firmware setup (current analog profile)
+# Firmware setup (current analog profile)
 
 This repository currently implements the existing classic ESP32 DevKit V1 analog prototype:
 
@@ -16,7 +16,7 @@ The INMP441/MAX98357A I2S pinout in the newer written proposal is not the confir
 
 Install Espressif's **esp32** board package and select **ESP32 Dev Module**. The sketch targets Arduino-ESP32 3.3.x (the project was authored against 3.3.12). Install the Links2004/Markus Sattler **WebSockets** library, recommended 2.7.2.
 
-Edit only local configuration constants in `LINKWIN_WSS_ESP32.ino`: `WIFI_SSID`, `WIFI_PASSWORD`, `WS_HOST` (`linkwin-wss-1.onrender.com`), `DEVICE_TOKEN`, `DEVICE_ID`, and `ROOM_ID`. Use a unique device ID per radio and the same room for radios that should talk.
+Edit only local configuration constants in `LINKWIN_WSS_ESP32.ino`: Wi-Fi values, `DEVICE_TOKEN`, unique `DEVICE_ID`, and common `ROOM_ID`. The committed sketch already uses `linkwin-wss-1.onrender.com`, `/ws`, and TLS port 443. It synchronizes NTP time before TLS and uses a core-0 network task plus dedicated core-1 capture and playback tasks. Use a unique device ID per radio and the same room for radios that should talk.
 
 ## TLS
 
@@ -26,4 +26,4 @@ Edit only local configuration constants in `LINKWIN_WSS_ESP32.ino`: `WIFI_SSID`,
 
 Select the correct COM port, use 115200 baud, upload, and open Serial Monitor at 115200. Confirm Wi-Fi, WSS, `[AUTH] Device registered`, and then `[PTT] Floor granted`. The firmware reconnects Wi-Fi/WSS, re-registers after every connection, sends a 10-second application heartbeat, tracks sequence gaps, bounds its playback ring, mutes playback while transmitting, and clears stale playback on PTT transitions.
 
-The 8-bit internal DAC and loop-driven analog sampling are prototype limitations. Audio quality, latency, and reconnection behavior require physical validation; this environment cannot compile/upload Arduino firmware or test speakers.
+The 8-bit internal DAC and analog path are prototype limitations. Audio quality, latency, and reconnection behavior require physical validation; this environment cannot compile/upload Arduino firmware or test speakers.
