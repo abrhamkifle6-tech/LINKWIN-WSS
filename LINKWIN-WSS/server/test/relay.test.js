@@ -15,7 +15,17 @@ function register(c,id,room="alpha"){c.ws.send(JSON.stringify({type:"register",d
 function frame(sequence=7){const b=Buffer.alloc(PROTOCOL.frameBytes);b.write("LWA1",0,"ascii");b.writeUInt32LE(sequence >>> 0,4);b.writeUInt16LE(160,8);b.writeUInt16LE(8000,10);return b;}
 test("health and metrics endpoints",async()=>{assert.equal((await httpGet("/health")).status,200);assert.equal((await httpGet("/metrics")).body.connectedDevices,0);});
 test("unauthorized and authorized WebSocket",async()=>{await assert.rejects(client("wrong"));const c=await client();assert.equal((await waitFor(c,m=>m.type==="hello")).frameBytes,PROTOCOL.frameBytes);c.ws.close();});
-test("registration, duplicate and identity validation",async()=>{const a=await client(),b=await client();register(a,"radio-a");assert.equal((await waitFor(a,m=>m.type==="registered")).deviceId,"radio-a");register(b,"radio-a");assert.equal((await waitFor(b,m=>m.type==="error")).code,"duplicate_device");const c=await client();c.ws.send(JSON.stringify({type:"register",deviceId:"bad id",room:"alpha"}));assert.equal((await waitFor(c,m=>m.type==="error")).code,"invalid_identity");a.ws.close();b.ws.close();c.ws.close();});
+test("registration validation; a reconnecting radio replaces its own zombie socket",async()=>{
+  const a=await client();register(a,"radio-a");assert.equal((await waitFor(a,m=>m.type==="registered")).deviceId,"radio-a");
+  const aClosed=new Promise(r=>a.ws.once("close",r));
+  const b=await client();register(b,"radio-a");
+  assert.equal((await waitFor(b,m=>m.type==="registered")).deviceId,"radio-a");   // newest connection wins, no lock-out
+  assert.equal((await waitFor(a,m=>m.type==="error")).code,"replaced_by_new_connection");
+  await aClosed;
+  assert.equal(relay.metrics().connectedDevices>=1,true);
+  const c=await client();c.ws.send(JSON.stringify({type:"register",deviceId:"bad id",room:"alpha"}));assert.equal((await waitFor(c,m=>m.type==="error")).code,"invalid_identity");
+  b.ws.close();c.ws.close();
+});
 test("heartbeat, floor arbitration, release and binary forwarding",async()=>{const a=await client(),b=await client(),other=await client();register(a,"a");register(b,"b");register(other,"c","beta");await waitFor(a,m=>m.type==="registered");await waitFor(b,m=>m.type==="registered");await waitFor(other,m=>m.type==="registered");a.ws.send(JSON.stringify({type:"heartbeat"}));assert.equal((await waitFor(a,m=>m.type==="heartbeat_ack")).type,"heartbeat_ack");a.ws.send(JSON.stringify({type:"ptt",state:"start"}));assert.equal((await waitFor(a,m=>m.state==="granted")).state,"granted");b.ws.send(JSON.stringify({type:"ptt",state:"start"}));assert.equal((await waitFor(b,m=>m.state==="busy")).state,"busy");a.ws.send(frame());assert.equal((await waitFor(b,m=>Buffer.isBuffer(m))).length,PROTOCOL.frameBytes);assert.equal(a.messages.some(m=>Buffer.isBuffer(m)),false);assert.equal(other.messages.some(m=>Buffer.isBuffer(m)),false);a.ws.send(JSON.stringify({type:"ptt",state:"stop"}));await waitFor(a,m=>m.state==="released");b.ws.send(JSON.stringify({type:"ptt",state:"start"}));assert.equal((await waitFor(b,m=>m.state==="granted")).state,"granted");a.ws.close();b.ws.close();other.ws.close();});
 test("malformed JSON/frame and room isolation",async()=>{const a=await client();a.ws.send("{");assert.equal((await waitFor(a,m=>m.type==="error")).code,"invalid_json");const b=await client();register(b,"d","x");await waitFor(b,m=>m.type==="registered");b.ws.send(JSON.stringify({type:"ptt",state:"start"}));await waitFor(b,m=>m.state==="granted");const bad=frame();bad.writeUInt16LE(159,8);b.ws.send(bad);assert.equal((await waitFor(b,m=>m.type==="error")).code,"invalid_frame_sample_count");a.ws.close();b.ws.close();});
 test("heartbeat timeout and floor cleanup",async()=>{const a=await client();register(a,"timeout");await waitFor(a,m=>m.type==="registered");a.ws.send(JSON.stringify({type:"ptt",state:"start"}));await waitFor(a,m=>m.state==="granted");await new Promise(r=>setTimeout(r,1200));assert.equal(relay.metrics().activeTalkers,0);});
@@ -41,4 +51,50 @@ test("sustained 30-second audio, validation, receiver isolation and sequence han
  sender.ws.send(frame(1499));assert.equal((await waitFor(sender,m=>m.type==="error")).code,"invalid_sequence");
  await new Promise(r=>setTimeout(r,50));
  for(const c of [sender,receiver,secondReceiver,otherRoom]) if(c.ws.readyState===WebSocket.OPEN)c.ws.close();
+});
+
+test("late audio after PTT release is dropped without disconnecting the radio",async()=>{
+  const a=await client(),b=await client();register(a,"late-a","late");register(b,"late-b","late");
+  await waitFor(a,m=>m.type==="registered");await waitFor(b,m=>m.type==="registered");
+  a.ws.send(JSON.stringify({type:"ptt",state:"start"}));await waitFor(a,m=>m.state==="granted");
+  a.ws.send(frame(1));await waitFor(b,m=>Buffer.isBuffer(m));
+  a.ws.send(JSON.stringify({type:"ptt",state:"stop"}));await waitFor(a,m=>m.state==="released");
+  for(let i=2;i<10;i++)a.ws.send(frame(i));            // in-flight frames that lose the race with "stop"
+  await new Promise(r=>setTimeout(r,150));
+  assert.equal(a.ws.readyState,WebSocket.OPEN);
+  assert.equal(b.messages.filter(m=>Buffer.isBuffer(m)).length,1);   // none of the late frames were relayed
+  a.ws.send(JSON.stringify({type:"ptt",state:"start"}));assert.equal((await waitFor(a,m=>m.state==="granted"&&m!==undefined)).state,"granted");
+  a.ws.close();b.ws.close();
+});
+
+test("a floor holder that goes silent loses the floor; sockets that never register are closed; max talk time",async()=>{
+  const r=createRelayServer({port:0,host:"127.0.0.1",deviceToken:token,staleSweepMs:20,heartbeatTimeoutMs:60000,floorIdleMs:200,registerTimeoutMs:300,maxTalkMs:600});
+  const addr=await r.start();const url=`ws://127.0.0.1:${addr.port}/ws`;
+  const open=()=>new Promise((res,rej)=>{const ws=new WebSocket(url,{headers:{Authorization:`Bearer ${token}`}});const messages=[];ws.on("message",(d,b)=>messages.push(b?Buffer.from(d):JSON.parse(d.toString())));ws.once("open",()=>res({ws,messages}));ws.once("error",rej);});
+  const a=await open(),b=await open(),idle=await open();
+  const idleClosed=new Promise(res=>idle.ws.once("close",res));
+  a.ws.send(JSON.stringify({type:"register",deviceId:"a",room:"r"}));b.ws.send(JSON.stringify({type:"register",deviceId:"b",room:"r"}));
+  await waitFor(a,m=>m.type==="registered");await waitFor(b,m=>m.type==="registered");
+  a.ws.send(JSON.stringify({type:"ptt",state:"start"}));await waitFor(a,m=>m.state==="granted");
+  await waitFor(b,m=>m.type==="floor"&&m.state==="free"&&m.reason==="audio_timeout");   // silent holder timed out
+  assert.equal(r.metrics().activeTalkers,0);
+  b.ws.send(JSON.stringify({type:"ptt",state:"start"}));await waitFor(b,m=>m.state==="granted");
+  for(let i=0;i<40;i++){b.ws.send(frame(i));await new Promise(x=>setTimeout(x,20));}  // keeps sending past maxTalkMs
+  await waitFor(a,m=>m.type==="floor"&&m.state==="free"&&m.reason==="max_talk_time");
+  await idleClosed;                                                                     // never registered
+  assert.equal(r.metrics().floorTimeouts>=2,true);
+  a.ws.close();b.ws.close();await r.close();
+});
+
+test("half-open sockets are detected by native ping/pong",async()=>{
+  const r=createRelayServer({port:0,host:"127.0.0.1",deviceToken:token,staleSweepMs:1000,heartbeatTimeoutMs:60000,pingIntervalMs:100});
+  const addr=await r.start();
+  const ws=new WebSocket(`ws://127.0.0.1:${addr.port}/ws`,{headers:{Authorization:`Bearer ${token}`},autoPong:false});
+  await new Promise((res,rej)=>{ws.once("open",res);ws.once("error",rej);});
+  ws.send(JSON.stringify({type:"register",deviceId:"zombie",room:"z"}));
+  await new Promise(x=>setTimeout(x,50));assert.equal(r.metrics().connectedDevices,1);
+  await new Promise(x=>setTimeout(x,450));                       // peer never answers pings
+  assert.equal(r.metrics().connectedDevices,0);
+  assert.ok(r.metrics().deadSocketsTerminated>=1);
+  ws.terminate();await r.close();
 });

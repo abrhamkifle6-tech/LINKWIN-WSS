@@ -14,7 +14,14 @@ export const DEFAULTS = Object.freeze({
   staleSweepMs: 5000, maxClients: 32, maxControlBytes: 1024,
   maxControlMessagesPerWindow: 30, controlWindowMs: 10000,
   maxAudioFramesPerWindow: 75, audioWindowMs: 1000, maxAudioBurst: 100,
-  maxBufferedAudioBytes: PROTOCOL.frameBytes * 50
+  maxBufferedAudioBytes: PROTOCOL.frameBytes * 50,
+  // --- reliability additions ---
+  pingIntervalMs: 15000,        // native WebSocket ping; dead (half-open) sockets are terminated
+  registerTimeoutMs: 10000,     // sockets that never register are closed (they would fill maxClients)
+  floorIdleMs: 3000,            // floor holder that sends no audio for this long loses the floor
+  maxTalkMs: 120000,            // hard cap for one continuous transmission
+  maxViolationsPerWindow: 100,  // tolerated soft protocol violations per controlWindowMs before closing
+  violationWindowMs: 10000
 });
 const safeEqual = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 const validIdentity = (v) => typeof v === "string" && /^[A-Za-z0-9_-]{1,32}$/.test(v);
@@ -31,10 +38,12 @@ const sequenceAdvanced = (previous, current) => previous === null || (((current 
 export function createRelayServer(options = {}) {
   const config = {...DEFAULTS, ...options}, clients = new Map(), rooms = new Map();
   let shuttingDown = false;
+  const counters = {replacedConnections:0, floorTimeouts:0, droppedUnauthorizedAudio:0, softViolations:0, deadSocketsTerminated:0};
   const metrics = () => ({
     connectedDevices: [...clients.values()].filter(c => c.registered).length,
     activeRooms: new Set([...clients.values()].filter(c => c.registered).map(c => c.room)).size,
-    activeTalkers: [...rooms.values()].filter(Boolean).length
+    activeTalkers: [...rooms.values()].filter(Boolean).length,
+    ...counters
   });
   const server = http.createServer((req, res) => {
     const u = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
@@ -42,6 +51,8 @@ export function createRelayServer(options = {}) {
     if (req.method === "GET" && u.pathname === "/metrics") return json(res, 200, metrics());
     return json(res, 404, {ok:false, error:"not_found"});
   });
+  // Render's proxy keeps connections idle longer than Node's 5s default; avoids sporadic 502s.
+  server.keepAliveTimeout = 65000; server.headersTimeout = 66000;
   const wss = new WebSocketServer({noServer:true, maxPayload:Math.max(config.maxControlBytes, PROTOCOL.frameBytes), perMessageDeflate:false});
   const send = (ws, message) => { if (ws.readyState !== WebSocket.OPEN) return false; try { ws.send(JSON.stringify(message)); return true; } catch { return false; } };
   const notify = (room, message, exclude) => { for (const [peer, state] of clients) if (peer !== exclude && state.registered && state.room === room) send(peer, message); };
@@ -55,7 +66,16 @@ export function createRelayServer(options = {}) {
   const remove = (ws, reason = "disconnected") => {
     const state = clients.get(ws); if (!state) return;
     release(ws, reason); if (state.registered) notify(state.room, {type:"presence", state:"left", deviceId:state.deviceId}, ws);
+    state.registered = false; state.hasFloor = false; state.closed = true;
     clients.delete(ws);
+  };
+  // Non-fatal protocol problem: drop the frame, tell the radio (at most once per second), and only
+  // disconnect it when it keeps misbehaving. A single late audio frame must never cost a connection.
+  const violation = (ws, state, code, {notifyPeer = true} = {}) => {
+    const at = Date.now(); counters.softViolations++;
+    if (at - state.violationWindowStart >= config.violationWindowMs) { state.violationWindowStart = at; state.violations = 0; }
+    if (++state.violations > config.maxViolationsPerWindow) return fail(ws, "too_many_violations");
+    if (notifyPeer && at - state.lastViolationNoticeAt >= 1000) { state.lastViolationNoticeAt = at; send(ws, {type:"error", code, fatal:false}); }
   };
   server.on("upgrade", (req, socket, head) => {
     const u = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
@@ -67,23 +87,26 @@ export function createRelayServer(options = {}) {
   });
   wss.on("connection", ws => {
     const now = Date.now();
-    const state = {deviceId:"", room:"", registered:false, hasFloor:false, lastSeen:now, controlWindowStart:now, controlCount:0, audioTokens:config.maxAudioBurst, audioRefillAt:now, lastAudioSequence:null, droppedAudio:0};
+    const state = {deviceId:"", room:"", registered:false, hasFloor:false, lastSeen:now, controlWindowStart:now, controlCount:0, audioTokens:config.maxAudioBurst, audioRefillAt:now, lastAudioSequence:null, droppedAudio:0,
+      closed:false, isAlive:true, connectedAt:now, floorGrantedAt:0, lastAudioAt:0, violations:0, violationWindowStart:now, lastViolationNoticeAt:0};
     clients.set(ws, state);
     send(ws, {type:"hello", protocol:PROTOCOL.name, audio:"PCM16LE", sampleRate:PROTOCOL.sampleRate, frameSamples:PROTOCOL.frameSamples, frameBytes:PROTOCOL.frameBytes});
     ws.on("message", (data, isBinary) => {
+      if (state.closed) return;
       const at = Date.now(); state.lastSeen = at;
       if (isBinary) {
-        if (!state.registered || !state.hasFloor) return fail(ws, "audio_not_permitted");
+        // Frames from a radio that just released PTT (or was replaced) are normal races: drop silently.
+        if (!state.registered || !state.hasFloor) { counters.droppedUnauthorizedAudio++; return violation(ws, state, "audio_not_permitted", {notifyPeer:false}); }
         const elapsed = Math.max(0, at - state.audioRefillAt);
         state.audioTokens = Math.min(config.maxAudioBurst, state.audioTokens + elapsed * config.maxAudioFramesPerWindow / config.audioWindowMs);
         state.audioRefillAt = at;
-        if (state.audioTokens < 1) return fail(ws, "audio_rate_limited");
+        if (state.audioTokens < 1) return violation(ws, state, "audio_rate_limited");
         state.audioTokens -= 1;
         const packet = Buffer.from(data), invalid = validateFrame(packet);
-        if (invalid) return fail(ws, invalid);
+        if (invalid) return violation(ws, state, invalid);
         const sequence = packet.readUInt32LE(4);
-        if (!sequenceAdvanced(state.lastAudioSequence, sequence)) return fail(ws, "invalid_sequence");
-        state.lastAudioSequence = sequence;
+        if (!sequenceAdvanced(state.lastAudioSequence, sequence)) return violation(ws, state, "invalid_sequence");
+        state.lastAudioSequence = sequence; state.lastAudioAt = at;
         for (const [peer, receiver] of clients) {
           if (peer === ws || !receiver.registered || receiver.room !== state.room || peer.readyState !== WebSocket.OPEN) continue;
           if (peer.bufferedAmount + packet.length > config.maxBufferedAudioBytes) { receiver.droppedAudio++; continue; }
@@ -99,7 +122,14 @@ export function createRelayServer(options = {}) {
       if (message.type === "register") {
         if (!validIdentity(message.deviceId) || !validIdentity(message.room)) return fail(ws, "invalid_identity");
         if (state.registered && (state.deviceId !== message.deviceId || state.room !== message.room)) return fail(ws, "registration_immutable");
-        if ([...clients.values()].some(other => other !== state && other.registered && other.deviceId === message.deviceId && other.room === message.room)) return fail(ws, "duplicate_device");
+        // Newest connection wins: a radio that reconnects after a network drop must not be locked out
+        // by its own half-open zombie socket.
+        for (const [oldWs, other] of [...clients]) {
+          if (oldWs === ws || !other.registered || other.deviceId !== message.deviceId || other.room !== message.room) continue;
+          counters.replacedConnections++;
+          remove(oldWs, "replaced"); send(oldWs, {type:"error", code:"replaced_by_new_connection", fatal:true});
+          try { oldWs.close(4000, "replaced"); } catch {} setTimeout(() => { try { oldWs.terminate(); } catch {} }, 1000).unref();
+        }
         state.deviceId = message.deviceId; state.room = message.room; state.registered = true;
         send(ws, {type:"registered", deviceId:state.deviceId, room:state.room}); notify(state.room, {type:"presence", state:"joined", deviceId:state.deviceId}, ws); return;
       }
@@ -109,21 +139,44 @@ export function createRelayServer(options = {}) {
         if (message.state === "start") {
           const holder = rooms.get(state.room);
           if (holder && holder !== ws) return send(ws, {type:"floor", state:"busy"});
-          rooms.set(state.room, ws); state.hasFloor = true; state.lastAudioSequence = null;
+          rooms.set(state.room, ws); state.hasFloor = true; state.lastAudioSequence = null; state.floorGrantedAt = at; state.lastAudioAt = 0;
           send(ws, {type:"floor", state:"granted"}); notify(state.room, {type:"talking", deviceId:state.deviceId}, ws);
         } else release(ws);
         return;
       }
       return fail(ws, "unknown_message");
     });
+    ws.on("pong", () => { state.isAlive = true; });
     ws.on("close", () => remove(ws));
     ws.on("error", error => console.error("[ws] client error:", error.message));
   });
-  const sweep = setInterval(() => { const now = Date.now(); for (const [ws, state] of clients) if (now - state.lastSeen > config.heartbeatTimeoutMs) { remove(ws, "heartbeat_timeout"); ws.terminate(); } }, config.staleSweepMs);
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [ws, state] of [...clients]) {
+      if (now - state.lastSeen > config.heartbeatTimeoutMs) { remove(ws, "heartbeat_timeout"); ws.terminate(); continue; }
+      if (!state.registered && now - state.connectedAt > config.registerTimeoutMs) { remove(ws, "register_timeout"); try { ws.close(1008, "register timeout"); } catch {} setTimeout(() => ws.terminate(), 500).unref(); continue; }
+      // Floor watchdog: a holder that stopped sending audio (crash, dead link) must not block the room.
+      if (state.hasFloor) {
+        const quietSince = Math.max(state.floorGrantedAt, state.lastAudioAt);
+        if (now - quietSince > config.floorIdleMs) { counters.floorTimeouts++; release(ws, "audio_timeout"); }
+        else if (now - state.floorGrantedAt > config.maxTalkMs) { counters.floorTimeouts++; release(ws, "max_talk_time"); }
+      }
+    }
+  }, config.staleSweepMs);
   sweep.unref();
+  // Native ping/pong finds half-open TCP connections (radio lost WiFi without a FIN) much sooner than 45 s.
+  const pinger = setInterval(() => {
+    for (const [ws, state] of [...clients]) {
+      if (!state.isAlive) { counters.deadSocketsTerminated++; remove(ws, "ping_timeout"); ws.terminate(); continue; }
+      state.isAlive = false; try { ws.ping(); } catch {}
+    }
+  }, config.pingIntervalMs);
+  pinger.unref();
   async function start() { await new Promise((resolve, reject) => { server.once("error", reject); server.listen(config.port, config.host, resolve); }); const address = server.address(); console.log(`[linkwin] HTTP + WSS listening on ${config.host}:${typeof address === "object" ? address.port : config.port}`); if (!config.deviceToken) console.warn("[linkwin] WARNING: DEVICE_TOKEN is empty; WS upgrades will be rejected."); return address; }
-  async function close() { shuttingDown = true; clearInterval(sweep); for (const ws of wss.clients) ws.close(1001, "server shutdown"); if (server.listening) await new Promise(resolve => server.close(resolve)); }
+  async function close() { shuttingDown = true; clearInterval(sweep); clearInterval(pinger); for (const ws of wss.clients) { send(ws, {type:"bye", reason:"server_restart"}); ws.close(1001, "server shutdown"); } if (server.listening) await new Promise(resolve => server.close(resolve)); }
   return {server, wss, start, close, metrics, clients, rooms, config};
 }
 const isMain = process.argv[1] && new URL(`file://${process.argv[1].replaceAll("\\","/")}`).href === import.meta.url;
+process.on("unhandledRejection", reason => console.error("[linkwin] unhandledRejection:", reason));
+process.on("uncaughtException", error => { console.error("[linkwin] uncaughtException:", error); process.exit(1); }); // Render restarts the service
 if (isMain) { const relay = createRelayServer(); relay.start().catch(error => { console.error("[linkwin] startup failed:", error); process.exitCode = 1; }); const shutdown = signal => { console.log(`[linkwin] ${signal}: closing connections`); relay.close().finally(() => process.exit(0)); }; process.once("SIGTERM", () => shutdown("SIGTERM")); process.once("SIGINT", () => shutdown("SIGINT")); }
