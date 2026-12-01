@@ -1,40 +1,25 @@
+#define USE_TLS 1
+#define TLS_VERIFY 0
+#define LIB_DEBUG 1
 #include <Arduino.h>
 #include <WiFi.h>
+#if USE_TLS
+#include <WiFiClientSecure.h>
+#endif
+#if LIB_DEBUG
+#define DEBUG_ESP_PORT Serial
+#endif
 #include <WebSocketsClient.h>
 #include <time.h>
 #include "root_ca.h"
-
-/*
-  LINKWIN WSS PTT firmware â€” classic ESP32 DevKit V1
-  Hardware: MAX9814 analog microphone + PAM8403 analog amplifier.
-  ESP32 core: 3.3.x (tested API target; compile on your installed 3.3.12).
-  Library: WebSockets by Markus Sattler (Links2004), v2.7.2 recommended.
-
-  Wiring:
-    MAX9814 OUT -> GPIO34, VDD -> 3V3, GND -> GND
-    GPIO25 DAC -> PAM8403 audio input (through AC coupling / suitable input circuit)
-    PAM8403 speaker output -> speaker (never connect speaker directly to GPIO25)
-    PTT button -> GPIO13 and GND (active LOW)
-    RED LED -> GPIO15 via resistor; GREEN LED -> GPIO27 via resistor
-
-  IMPORTANT TLS:
-  Paste the correct root CA PEM for your deployed Render hostname into root_ca.h.
-  Do not replace certificate validation with setInsecure() for real use.
-*/
-#include <Arduino.h>
-#include <WiFi.h>
-#include <WebSocketsClient.h>
-#include <time.h>
-#include "root_ca.h"
+#include "secrets.h"
 
 static const char* WIFI_SSID = "LINKWIN-LAB";
 static const char* WIFI_PASSWORD = "12345678";
-static const char* WS_HOST = "10.135.238.22";
-static const uint16_t WS_PORT = 10000;
+static const char* WS_HOST = "linkwin-wss-1.onrender.com";
+static const uint16_t WS_PORT = USE_TLS ? 443 : 10000;
 static const char* WS_PATH = "/ws";
-// Set this only in a local, uncommitted copy before flashing. Never commit a real token.
-static const char* DEVICE_TOKEN = "a789049fd721af351743ef08d83a628c";
-static const char* DEVICE_ID = "radio-a";
+static const char* DEVICE_ID = "radio-b";
 static const char* ROOM_ID = "default";
 
 constexpr uint8_t PIN_MIC = 34;
@@ -50,6 +35,8 @@ constexpr size_t FRAME_BYTES = HEADER_BYTES + FRAME_SAMPLES * 2;
 constexpr size_t PLAYBACK_CAPACITY = 4096;
 
 WebSocketsClient ws;
+char authHeader[96];
+SemaphoreHandle_t logMutex;
 SemaphoreHandle_t wsMutex;
 TaskHandle_t networkTaskHandle, captureTaskHandle, playbackTaskHandle;
 portMUX_TYPE playbackMux = portMUX_INITIALIZER_UNLOCKED;
@@ -58,10 +45,10 @@ int16_t playback[PLAYBACK_CAPACITY];
 volatile uint32_t playWrite = 0;
 volatile uint32_t playRead = 0;
 
-bool wsConnected = false;
-bool registered = false;
-bool floorGranted = false;
-bool pttWasPressed = false;
+volatile bool wsConnected = false;
+volatile bool registered = false;
+volatile bool floorGranted = false;
+volatile bool pttWasPressed = false;
 uint32_t sequenceNo = 0;
 uint32_t lastHeartbeat = 0;
 uint32_t lastStatus = 0;
@@ -69,14 +56,16 @@ uint32_t nextPlaybackAt = 0;
 int32_t micBaselineQ8 = 2048L * 256;
 uint32_t txFrames = 0, rxFrames = 0, rxDrops = 0, rxLastSequence = 0;
 uint32_t rxGapFrames = 0;
-bool websocketStarted = false;
+volatile bool websocketStarted = false;
+volatile bool configError = false;
+#define LOGF(...) do { if (logMutex && xSemaphoreTakeRecursive(logMutex, pdMS_TO_TICKS(100)) == pdTRUE) { Serial.printf(__VA_ARGS__); Serial.flush(); xSemaphoreGiveRecursive(logMutex); } } while (0)
+#define LOGLN(x) do { if (logMutex && xSemaphoreTakeRecursive(logMutex, pdMS_TO_TICKS(100)) == pdTRUE) { Serial.println(x); Serial.flush(); xSemaphoreGiveRecursive(logMutex); } } while (0)
 
-static bool rootCaConfigured() {
-  return ROOT_CA_PEM[0] != '\0' && strstr(ROOT_CA_PEM, "PASTE_") == nullptr;
-}
+
+static bool rootCaConfigured() { return strstr(ROOT_CA_PEM, "BEGIN CERTIFICATE") != nullptr; }
 
 void sendControl(const char* type, const char* value = nullptr) {
-  if (!wsConnected || !wsMutex || xSemaphoreTake(wsMutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+  if (!wsConnected || !wsMutex || xSemaphoreTakeRecursive(wsMutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
   char msg[192];
   if (strcmp(type, "register") == 0) {
     snprintf(msg, sizeof(msg),
@@ -87,7 +76,7 @@ void sendControl(const char* type, const char* value = nullptr) {
     snprintf(msg, sizeof(msg), "{\"type\":\"heartbeat\"}");
   }
   ws.sendTXT(msg);
-  xSemaphoreGive(wsMutex);
+  xSemaphoreGiveRecursive(wsMutex);
 }
 
 void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
@@ -97,14 +86,17 @@ void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
       websocketStarted = true;
       registered = false;
       floorGranted = false;
-      Serial.println("[WSS] Connected; registering device");
+      LOGF("[WSS] Connected to wss://%s%s\n", WS_HOST, WS_PATH);
       sendControl("register");
       break;
     case WStype_DISCONNECTED:
       wsConnected = false;
       registered = false;
       floorGranted = false;
-      Serial.println("[WSS] Disconnected; auto-reconnect enabled");
+      LOGLN("[WSS] Disconnected; auto-reconnect enabled");
+      break;
+    case WStype_ERROR:
+      LOGF("[WSS] ERROR length=%u\n", (unsigned)length);
       break;
     case WStype_TEXT: {
       char textBuffer[256];
@@ -114,17 +106,17 @@ void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
       String text(textBuffer);
       if (text.indexOf("\"registered\"") >= 0) {
         registered = true;
-        Serial.println("[AUTH] Device registered");
+        LOGLN("[AUTH] Device registered");
       } else if (text.indexOf("\"granted\"") >= 0) {
         floorGranted = true;
-        Serial.println("[PTT] Floor granted");
+        LOGLN("[PTT] Floor granted");
       } else if (text.indexOf("\"busy\"") >= 0) {
         floorGranted = false;
-        Serial.println("[PTT] Channel busy");
+        LOGLN("[PTT] Channel busy");
       } else if (text.indexOf("\"released\"") >= 0 || text.indexOf("\"free\"") >= 0) {
         floorGranted = false;
       } else if (text.indexOf("\"error\"") >= 0) {
-        Serial.printf("[SERVER] %s\n", text.c_str());
+        LOGF("[SERVER] %s\n", text.c_str());
       }
       break;
     }
@@ -158,7 +150,7 @@ void connectNetwork() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
-  Serial.println("[WIFI] Driver initialized");
+  LOGLN("[WIFI] Driver initialized");
 }
 
 bool clockIsValid() { return time(nullptr) > 1700000000; }
@@ -166,20 +158,61 @@ bool clockIsValid() { return time(nullptr) > 1700000000; }
 void syncClock() {
   configTime(0, 0, "pool.ntp.org", "time.nist.gov");
   const uint32_t started = millis();
-  while (!clockIsValid() && millis() - started < 15000) { delay(250); Serial.print("."); }
-  Serial.println(clockIsValid() ? "\n[TLS] NTP clock synchronized" : "\n[TLS] NTP synchronization timed out");
+  while (!clockIsValid() && millis() - started < 15000) { delay(250); LOGF("."); }
+  LOGLN(clockIsValid() ? "\n[TLS] NTP clock synchronized" : "\n[TLS] NTP synchronization timed out");
+}
+
+static void validateConfig() {
+  if (DEVICE_TOKEN == nullptr || DEVICE_TOKEN[0] == 0 || strcmp(DEVICE_TOKEN, "SET_LOCAL_DEVICE_TOKEN") == 0) { LOGLN("[CONFIG] DEVICE_TOKEN is missing."); configError = true; }
+  if (strstr(WS_HOST, "YOUR-SERVICE") != nullptr) { LOGLN("[CONFIG] WS_HOST is still a placeholder."); configError = true; }
+#if USE_TLS && TLS_VERIFY
+  if (!rootCaConfigured()) { LOGLN("[CONFIG] TLS_VERIFY=1 but root_ca.h has no BEGIN CERTIFICATE."); configError = true; }
+#endif
+}
+
+void probeServer() {
+#if USE_TLS
+  WiFiClientSecure probe;
+#if TLS_VERIFY
+  probe.setCACert(ROOT_CA_PEM);
+#else
+  probe.setInsecure();
+#endif
+  probe.setTimeout(10000);
+  if (probe.connect(WS_HOST, WS_PORT)) LOGF("[NET] TLS probe %s:%u OK\n", WS_HOST, WS_PORT);
+  else { char errorText[128] = {}; int errorCode = probe.lastError(errorText, sizeof(errorText)); LOGF("[NET] TLS probe %s:%u FAILED code=%d error=%s\n", WS_HOST, WS_PORT, errorCode, errorText); }
+  probe.stop();
+#else
+  WiFiClient probe; probe.setTimeout(10000);
+  if (probe.connect(WS_HOST, WS_PORT)) LOGF("[NET] TCP probe %s:%u OK\n", WS_HOST, WS_PORT); else LOGLN("[NET] TCP probe FAILED");
+  probe.stop();
+#endif
 }
 
 void startWebSocket() {
-  if (strcmp(DEVICE_TOKEN, "SET_LOCAL_DEVICE_TOKEN") == 0) { Serial.println("[AUTH] Set DEVICE_TOKEN in a local uncommitted sketch copy."); return; }
-  ws.setExtraHeaders((String("Authorization: Bearer ") + DEVICE_TOKEN + "\r\n").c_str());
+  if (configError) return;
+  snprintf(authHeader, sizeof(authHeader), "Authorization: Bearer %s", DEVICE_TOKEN);
+  ws.setExtraHeaders(authHeader);
   ws.setReconnectInterval(5000);
   ws.enableHeartbeat(15000, 5000, 2);
+  ws.onEvent(onWebSocketEvent);
+#if USE_TLS && TLS_VERIFY
   syncClock();
-  if (!clockIsValid()) { Serial.println("[TLS] Refusing WSS until the ESP32 clock is valid."); return; }
+  if (!clockIsValid()) { LOGLN("[TLS] Refusing WSS until the ESP32 clock is valid."); return; }
+  probeServer();
   websocketStarted = true;
-  ws.begin(WS_HOST, WS_PORT, WS_PATH); // local relay on laptop
-  Serial.printf("[WSS] Connecting to wss://%s%s\n", WS_HOST, WS_PATH);
+  ws.beginSslWithCA(WS_HOST, WS_PORT, WS_PATH, ROOT_CA_PEM);
+#elif USE_TLS
+  LOGLN("[TLS] WARNING: certificate verification is disabled for bring-up.");
+  probeServer();
+  websocketStarted = true;
+  ws.beginSSL(WS_HOST, WS_PORT, WS_PATH);
+#else
+  probeServer();
+  websocketStarted = true;
+  ws.begin(WS_HOST, WS_PORT, WS_PATH);
+#endif
+  LOGF("[WSS] Connecting to %s://%s:%u%s\n", USE_TLS ? "wss" : "ws", WS_HOST, WS_PORT, WS_PATH);
 }
 
 void captureAndSendFrame() {
@@ -206,7 +239,7 @@ void captureAndSendFrame() {
     txFrame[HEADER_BYTES + i * 2 + 1] = u >> 8;
   }
   bool sent = false;
-  if (wsMutex && xSemaphoreTake(wsMutex, pdMS_TO_TICKS(100)) == pdTRUE) { sent = ws.sendBIN(txFrame, FRAME_BYTES); xSemaphoreGive(wsMutex); }
+  if (wsMutex && xSemaphoreTakeRecursive(wsMutex, pdMS_TO_TICKS(100)) == pdTRUE) { sent = ws.sendBIN(txFrame, FRAME_BYTES); xSemaphoreGiveRecursive(wsMutex); }
   if (sent) {
     ++sequenceNo;
     ++txFrames;
@@ -251,14 +284,15 @@ void playbackTask(void*) {
 }
 
 void networkTask(void*) {
-  uint32_t lastWifiAttempt = millis() - 5000;
+  uint32_t lastWifiAttempt = millis() - 5000, lastProbe = 0;
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
       websocketStarted = false; wsConnected = false; registered = false; floorGranted = false;
-      if (millis() - lastWifiAttempt >= 5000) { lastWifiAttempt = millis(); WiFi.disconnect(); WiFi.begin(WIFI_SSID, WIFI_PASSWORD); Serial.println("[WIFI] retrying connection"); }
+      if (millis() - lastWifiAttempt >= 5000) { lastWifiAttempt = millis(); WiFi.disconnect(); WiFi.begin(WIFI_SSID, WIFI_PASSWORD); LOGLN("[WIFI] retrying connection"); }
     } else {
-      if (!wsConnected && !websocketStarted) startWebSocket();
-      ws.loop();
+      if (!wsConnected && !websocketStarted && !configError) startWebSocket();
+      if (websocketStarted && !wsConnected && millis() - lastProbe >= 15000) { lastProbe = millis(); LOGLN("[WS] still not connected"); probeServer(); }
+      if (wsMutex && xSemaphoreTakeRecursive(wsMutex, pdMS_TO_TICKS(100)) == pdTRUE) { ws.loop(); xSemaphoreGiveRecursive(wsMutex); }
     }
     vTaskDelay(pdMS_TO_TICKS(1));
   }
@@ -266,17 +300,19 @@ void networkTask(void*) {
 
 void setup() {
   Serial.begin(115200);
+  logMutex = xSemaphoreCreateRecursiveMutex();
+  wsMutex = xSemaphoreCreateRecursiveMutex();
+  validateConfig();
   pinMode(PIN_PTT, INPUT_PULLUP); // button to GND = pressed
   pinMode(PIN_RED, OUTPUT);
   pinMode(PIN_GREEN, OUTPUT);
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_MIC, ADC_11db);
   dacWrite(PIN_DAC, 128);
-  Serial.println("\n=== LINKWIN WSS PTT ===");
-  Serial.println("[PTT] GPIO13 to GND when pressed");
+  LOGLN("\n=== LINKWIN WSS PTT ===");
+  LOGLN("[PTT] GPIO13 to GND when pressed");
   connectNetwork();
-  wsMutex = xSemaphoreCreateMutex();
-  xTaskCreatePinnedToCore(networkTask, "network", 8192, nullptr, 3, &networkTaskHandle, 0);
+  xTaskCreatePinnedToCore(networkTask, "network", 16384, nullptr, 3, &networkTaskHandle, 0);
   xTaskCreatePinnedToCore(captureTask, "capture", 8192, nullptr, 1, &captureTaskHandle, 1);
   xTaskCreatePinnedToCore(playbackTask, "playback", 4096, nullptr, 1, &playbackTaskHandle, 1);
 }
@@ -298,10 +334,6 @@ void loop() {
     clearPlayback();
   }
 
-  if (wsConnected && registered && pressed && floorGranted) {
-    captureAndSendFrame();
-  }
-
   // Heartbeat also keeps the Render free service active while connected.
   if (wsConnected && millis() - lastHeartbeat >= 10000) {
     lastHeartbeat = millis();
@@ -312,9 +344,9 @@ void loop() {
 
   if (millis() - lastStatus >= 3000) {
     lastStatus = millis();
-    Serial.printf("[STATUS] wifi=%d wss=%d registered=%d floor=%d ptt=%d tx=%lu rx=%lu drops=%lu gaps=%lu RSSI=%ld\n",
+    LOGF("[STATUS] wifi=%d wss=%d registered=%d floor=%d ptt=%d tx=%lu rx=%lu drops=%lu gaps=%lu RSSI=%ld heap=%lu\n",
       WiFi.status() == WL_CONNECTED, wsConnected, registered, floorGranted, pressed,
       (unsigned long)txFrames, (unsigned long)rxFrames, (unsigned long)rxDrops, (unsigned long)rxGapFrames,
-      WiFi.status() == WL_CONNECTED ? (long)WiFi.RSSI() : 0L);
+      WiFi.status() == WL_CONNECTED ? (long)WiFi.RSSI() : 0L, (unsigned long)ESP.getFreeHeap());
   }
 }

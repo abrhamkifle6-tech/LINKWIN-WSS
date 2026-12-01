@@ -17,11 +17,12 @@ while True:
  if len(d)!=320: break
  s.write(np.frombuffer(d,dtype=np.int16).reshape(-1,1))
 `;
-const audio = spawn("python", ["-u", "-c", pythonCode], { stdio: ["pipe", "inherit", "inherit"] });
+const audio = spawn("C:\\Python314\\python.exe", ["-u", "-c", pythonCode], { stdio: ["pipe", "inherit", "inherit"] });
 audio.on("error", (e) => console.error("Audio output error:", e.message));
 
 const ws = new WebSocket(`${protocol}://${host}:${port}/ws`, { headers: { Authorization: `Bearer ${token}` } });
 let heartbeat;
+let receivedFrames = 0;
 ws.on("open", () => {
   console.log(`Connected as ${deviceId} in room ${room}`);
   ws.send(JSON.stringify({ type: "register", deviceId, room }));
@@ -30,7 +31,7 @@ ws.on("open", () => {
 ws.on("message", (data, isBinary) => {
   if (isBinary) {
     const frame = Buffer.from(data);
-    if (frame.length === 332 && frame.toString("ascii", 0, 4) === "LWA1") audio.stdin.write(frame.subarray(12));
+    if (frame.length === 332 && frame.toString("ascii", 0, 4) === "LWA1") { receivedFrames++; audio.stdin.write(frame.subarray(12)); if (receivedFrames % 50 === 0) console.log(`Received audio frames: ${receivedFrames}`); }
     return;
   }
   console.log("SERVER:", data.toString());

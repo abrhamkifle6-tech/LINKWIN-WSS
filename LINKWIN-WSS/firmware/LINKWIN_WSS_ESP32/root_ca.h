@@ -1,6 +1,4 @@
 #pragma once
-// REQUIRED: Paste the PEM-encoded trusted root CA certificate for your Render
-// service's TLS certificate chain here. Obtain it after deployment using the
-// OpenSSL instructions in docs/firmware-setup.md.
-// Do NOT use setInsecure() for deployed radios.
-static const char ROOT_CA_PEM[] PROGMEM = R"LINKWIN_CA(a789049fd721af351743ef08d83a628c)LINKWIN_CA";
+// Render may rotate certificates between Let's Encrypt and Google Trust Services.
+// For TLS_VERIFY=1, concatenate ISRG Root X1 and GTS Root R1/R4 PEM certificates here.
+static const char ROOT_CA_PEM[] PROGMEM = R"LINKWIN_CA(PASTE_ROOT_CA_PEM_HERE)LINKWIN_CA";
