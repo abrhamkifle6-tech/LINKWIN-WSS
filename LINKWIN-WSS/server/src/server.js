@@ -58,11 +58,12 @@ export function createRelayServer(options = {}) {
   const notify = (room, message, exclude) => { for (const [peer, state] of clients) if (peer !== exclude && state.registered && state.room === room) send(peer, message); };
   const release = (ws, reason = "released") => {
     const state = clients.get(ws); if (!state?.hasFloor) return;
+    console.log(`[floor] released ${state.deviceId} room=${state.room} reason=${reason}`);
     state.hasFloor = false; if (rooms.get(state.room) === ws) rooms.delete(state.room);
     notify(state.room, {type:"floor", state:"free", deviceId:state.deviceId, reason}, ws);
     send(ws, {type:"floor", state:"released", reason});
   };
-  const fail = (ws, code, reason = code) => { send(ws, {type:"error", code}); ws.close(1008, reason); };
+  const fail = (ws, code, reason = code) => { console.log(`[fail] ${clients.get(ws)?.deviceId || "unregistered"} code=${code}`); send(ws, {type:"error", code}); ws.close(1008, reason); };
   const remove = (ws, reason = "disconnected") => {
     const state = clients.get(ws); if (!state) return;
     release(ws, reason); if (state.registered) notify(state.room, {type:"presence", state:"left", deviceId:state.deviceId}, ws);
@@ -127,6 +128,7 @@ export function createRelayServer(options = {}) {
         for (const [oldWs, other] of [...clients]) {
           if (oldWs === ws || !other.registered || other.deviceId !== message.deviceId || other.room !== message.room) continue;
           counters.replacedConnections++;
+          console.log(`[register] replacing deviceId=${message.deviceId} room=${message.room}`);
           remove(oldWs, "replaced"); send(oldWs, {type:"error", code:"replaced_by_new_connection", fatal:true});
           try { oldWs.close(4000, "replaced"); } catch {} setTimeout(() => { try { oldWs.terminate(); } catch {} }, 1000).unref();
         }

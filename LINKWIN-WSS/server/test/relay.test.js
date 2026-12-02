@@ -27,6 +27,29 @@ test("registration validation; a reconnecting radio replaces its own zombie sock
   b.ws.close();c.ws.close();
 });
 test("heartbeat, floor arbitration, release and binary forwarding",async()=>{const a=await client(),b=await client(),other=await client();register(a,"a");register(b,"b");register(other,"c","beta");await waitFor(a,m=>m.type==="registered");await waitFor(b,m=>m.type==="registered");await waitFor(other,m=>m.type==="registered");a.ws.send(JSON.stringify({type:"heartbeat"}));assert.equal((await waitFor(a,m=>m.type==="heartbeat_ack")).type,"heartbeat_ack");a.ws.send(JSON.stringify({type:"ptt",state:"start"}));assert.equal((await waitFor(a,m=>m.state==="granted")).state,"granted");b.ws.send(JSON.stringify({type:"ptt",state:"start"}));assert.equal((await waitFor(b,m=>m.state==="busy")).state,"busy");a.ws.send(frame());assert.equal((await waitFor(b,m=>Buffer.isBuffer(m))).length,PROTOCOL.frameBytes);assert.equal(a.messages.some(m=>Buffer.isBuffer(m)),false);assert.equal(other.messages.some(m=>Buffer.isBuffer(m)),false);a.ws.send(JSON.stringify({type:"ptt",state:"stop"}));await waitFor(a,m=>m.state==="released");b.ws.send(JSON.stringify({type:"ptt",state:"start"}));assert.equal((await waitFor(b,m=>m.state==="granted")).state,"granted");a.ws.close();b.ws.close();other.ws.close();});
+test("ptt stop broadcasts free to peers",async()=>{
+  const a=await client(),b=await client();register(a,"stop-a","stop-room");register(b,"stop-b","stop-room");
+  await waitFor(a,m=>m.type==="registered");await waitFor(b,m=>m.type==="registered");
+  a.ws.send(JSON.stringify({type:"ptt",state:"start"}));await waitFor(a,m=>m.type==="floor"&&m.state==="granted");
+  a.ws.send(JSON.stringify({type:"ptt",state:"stop"}));
+  const free=await waitFor(b,m=>m.type==="floor"&&m.state==="free"&&m.deviceId==="stop-a");
+  assert.equal(free.reason,"released");
+  assert.equal((await waitFor(a,m=>m.type==="floor"&&m.state==="released")).reason,"released");
+  a.ws.close();b.ws.close();
+});
+
+test("duplicate device replacement releases its floor",async()=>{
+  const old=await client(),peer=await client();register(old,"duplicate-radio","replace-room");register(peer,"replace-peer","replace-room");
+  await waitFor(old,m=>m.type==="registered");await waitFor(peer,m=>m.type==="registered");
+  old.ws.send(JSON.stringify({type:"ptt",state:"start"}));await waitFor(old,m=>m.type==="floor"&&m.state==="granted");
+  const replacement=await client();register(replacement,"duplicate-radio","replace-room");
+  await waitFor(replacement,m=>m.type==="registered");
+  const free=await waitFor(peer,m=>m.type==="floor"&&m.state==="free"&&m.deviceId==="duplicate-radio");
+  assert.equal(free.reason,"replaced");
+  assert.equal((await waitFor(old,m=>m.type==="error"&&m.code==="replaced_by_new_connection")).fatal,true);
+  assert.equal(relay.metrics().activeTalkers,0);
+  old.ws.close();peer.ws.close();replacement.ws.close();
+});
 test("malformed JSON/frame and room isolation",async()=>{const a=await client();a.ws.send("{");assert.equal((await waitFor(a,m=>m.type==="error")).code,"invalid_json");const b=await client();register(b,"d","x");await waitFor(b,m=>m.type==="registered");b.ws.send(JSON.stringify({type:"ptt",state:"start"}));await waitFor(b,m=>m.state==="granted");const bad=frame();bad.writeUInt16LE(159,8);b.ws.send(bad);assert.equal((await waitFor(b,m=>m.type==="error")).code,"invalid_frame_sample_count");a.ws.close();b.ws.close();});
 test("heartbeat timeout and floor cleanup",async()=>{const a=await client();register(a,"timeout");await waitFor(a,m=>m.type==="registered");a.ws.send(JSON.stringify({type:"ptt",state:"start"}));await waitFor(a,m=>m.state==="granted");await new Promise(r=>setTimeout(r,1200));assert.equal(relay.metrics().activeTalkers,0);});
 

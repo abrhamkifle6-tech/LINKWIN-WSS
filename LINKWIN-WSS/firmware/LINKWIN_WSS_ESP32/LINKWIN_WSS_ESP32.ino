@@ -15,7 +15,7 @@
 #define USE_TLS 1
 #define TLS_VERIFY 0          // set 1 after pasting the real CA chain into root_ca.h
 #define LIB_DEBUG 0           // set 1 for WebSockets library debug output (slows the serial port)
-#define DAC_DIRECT_REG 1      // write the DAC register from the timer ISR; set 0 to use dacWrite() instead
+#define DAC_DIRECT_REG 0      // write the DAC register from the timer ISR; set 0 to use dacWrite() instead
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -46,6 +46,7 @@ static const char* ROOM_ID = "default";
 constexpr uint8_t PIN_MIC = 34;
 constexpr uint8_t PIN_DAC = 25;
 constexpr uint8_t PIN_PTT = 13;
+constexpr uint8_t PIN_TX_STOP = 12;  // active-low emergency transmit stop
 constexpr uint8_t PIN_RED = 15;
 constexpr uint8_t PIN_GREEN = 27;
 
@@ -56,19 +57,19 @@ constexpr size_t HEADER_BYTES = 12;
 constexpr size_t FRAME_BYTES = HEADER_BYTES + FRAME_SAMPLES * 2;
 
 // ---- audio tuning knobs
-constexpr int32_t MIC_GAIN = 24;              // ADC counts -> 16-bit scale (same meaning as before)
+constexpr int32_t MIC_GAIN = 16;              // ADC counts -> 16-bit scale (same meaning as before)
 constexpr int32_t HP_A_Q12 = 3727;            // 1st-order high-pass, ~120 Hz at 8 kHz (a = 0.91)
-constexpr int32_t AGC_TARGET_PEAK = 20000;    // speech peaks are steered to this level (full scale = 32767)
+constexpr int32_t AGC_TARGET_PEAK = 16000;    // speech peaks are steered to this level (full scale = 32767)
 constexpr int32_t AGC_MIN_Q8 = 128;           // 0.5x
-constexpr int32_t AGC_MAX_Q8 = 1024;          // 4x
+constexpr int32_t AGC_MAX_Q8 = 512;          // 4x
 constexpr int32_t GATE_OPEN_LEVEL = 400;      // envelope below this = background noise (post MIC_GAIN scale)
-constexpr int32_t GATE_FLOOR_Q8 = 40;         // gate closed = 15 % gain (soft expander, not a hard mute)
+constexpr int32_t GATE_FLOOR_Q8 = 0;         // hard mute while the noise gate is closed
 constexpr int32_t GATE_HOLD_SAMPLES = 1200;   // keep open 150 ms after speech
 constexpr int32_t TX_FADE_IN_SAMPLES = 160;   // 20 ms ramp at the start of every transmission
-constexpr int32_t SPK_GAIN_Q8 = 256;          // playback volume (256 = 1.0x). Raise to 384 if too quiet.
+constexpr int32_t SPK_GAIN_Q8 = 100;          // playback volume (256 = 1.0x). Raise to 384 if too quiet.
 constexpr uint32_t RX_PREROLL_SAMPLES = 640;  // 80 ms jitter buffer before playback starts / resumes
 constexpr uint32_t RX_HIGH_WATER_SAMPLES = 2400; // 300 ms: drop incoming frames above this (bounded latency)
-constexpr uint32_t PLC_MAX_FRAMES = 2;        // conceal up to 2 lost frames (40 ms), more = silence
+constexpr uint32_t PLC_MAX_FRAMES = 0;        // do not repeat old speech; prevents audible echo after PTT release
 constexpr uint32_t TX_MAX_BACKLOG_FRAMES = 4; // never let transmit latency exceed 80 ms
 
 // ---- network / recovery tuning
@@ -150,6 +151,7 @@ TaskHandle_t networkTaskHandle, captureTaskHandle;
 hw_timer_t* audioTimer = nullptr;
 
 volatile bool pttPressed = false;       // loop task -> everyone (debounced)
+volatile bool txStopPressed = false;    // GPIO12 active-low transmit kill switch
 std::atomic<bool> txActive{false};      // network task -> ISR/capture: floor granted and button held
 std::atomic<uint32_t> rxFlushEpoch{0};   // bump to ask the ISR to drop buffered playback
 volatile bool wsConnected = false, registered = false, floorGranted = false, floorDenied = false;
@@ -178,7 +180,19 @@ static inline __attribute__((always_inline)) void dacOut(uint8_t v) {
 
 void IRAM_ATTR audioIsr() {
   int32_t out;
-  if (isrPhase == 0) {
+  // Half-duplex safety: while PTT is pressed the speaker must be silent.
+  // Do this in the ISR so no already-buffered RX audio can leak through.
+  if (pttPressed) {
+    if (isrPhase == 0) {
+      uint32_t epoch = rxFlushEpoch.load(std::memory_order_acquire);
+      if (epoch != isrSeenEpoch) isrSeenEpoch = epoch;
+      rxRing.flushConsumer();
+      isrPlaying = false;
+      isrPrev = 0;
+      isrCur = 0;
+    }
+    out = 0;
+  } else if (isrPhase == 0) {
     uint32_t epoch = rxFlushEpoch.load(std::memory_order_acquire);
     if (epoch != isrSeenEpoch) { isrSeenEpoch = epoch; rxRing.flushConsumer(); isrPlaying = false; }
     if (!isrPlaying && rxRing.size() >= RX_PREROLL_SAMPLES) isrPlaying = true;
@@ -203,7 +217,7 @@ void IRAM_ATTR audioIsr() {
   isrNsErr = err > 256 ? 256 : (err < -256 ? -256 : err);
   dacOut((uint8_t)d);
 
-  if (txActive.load(std::memory_order_relaxed)) {        // 16 kHz ADC pacing for the capture task
+  if (pttPressed && txActive.load(std::memory_order_relaxed)) { // capture only during an active PTT transmission
     BaseType_t woken = pdFALSE;
     vTaskNotifyGiveFromISR(captureTaskHandle, &woken);
     if (woken) portYIELD_FROM_ISR(woken);
@@ -288,7 +302,9 @@ void captureTask(void*) {
   bool primed = false;
   for (;;) {
     uint32_t n = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
-    if (!txActive.load()) { primed = false; continue; }
+    // Never touch the microphone unless PTT is physically pressed and the
+    // relay has granted the floor (txActive is asserted only then).
+    if (txStopPressed || !pttPressed || !txActive.load()) { primed = false; continue; }
     if (n == 0) continue;
     if (n > 2) statCapOverruns += n - 1;                // ADC could not keep up with 16 kHz
     int32_t c = analogRead(PIN_MIC);
@@ -307,10 +323,20 @@ static uint32_t lastRxAt = 0, lastHeartbeatAt = 0, registerSentAt = 0, floorReqA
 static uint32_t wsDownSince = 0, wifiDownSince = 0, wifiAttemptAt = 0, lastHardResetAt = 0, lastBackoffUpdate = 0, heapLowSince = 0;
 static uint8_t registerTries = 0;
 static bool floorRequested = false;
+static bool stopPending = false;
+static uint32_t stopLastAttemptAt = 0;
+static uint32_t lastPttControlAt = 0;
 static uint32_t txSeq = 0;
 static uint8_t txFrame[FRAME_BYTES];
 static bool wsBegun = false;
 static volatile uint8_t lastWifiReason = 0;
+static String wifiTargetSsid;
+static String wifiCandidates[8];
+static uint8_t wifiCandidateCount = 0, wifiCandidateIndex = 0;
+
+static bool sendTextOk(const char* msg) {
+  return wsConnected && ws.sendTXT(msg);
+}
 
 static void sendText(const char* msg) {
   if (wsConnected) ws.sendTXT(msg);
@@ -323,10 +349,19 @@ static void sendRegister() {
   registerSentAt = millis();
 }
 
-static void sendPtt(const char* state) {
+static bool sendPtt(const char* state) {
+  const uint32_t now = millis();
+  if (lastPttControlAt != 0 && now - lastPttControlAt < 334) {
+    LOGF("[PTT] %s deferred by control rate limit\n", state);
+    return false;
+  }
+  lastPttControlAt = now;
   char msg[64];
   snprintf(msg, sizeof(msg), "{\"type\":\"ptt\",\"state\":\"%s\"}", state);
-  sendText(msg);
+  LOGF("[PTT] -> %s\n", state);
+  bool ok = sendTextOk(msg);
+  if (!ok) LOGF("[PTT] sendTXT failed for %s\n", state);
+  return ok;
 }
 
 // Everything that must happen whenever the link goes away, for ANY reason. Idempotent.
@@ -334,6 +369,7 @@ static void onLinkDown(const char* why) {
   if (wsConnected) LOGF("[WSS] link down: %s\n", why);
   wsConnected = false; registered = false;
   floorRequested = false; floorGranted = false; floorDenied = false;
+  stopPending = false; stopLastAttemptAt = 0; lastPttControlAt = 0;
   txActive.store(false);
   rxResetStream();
   if (wsDownSince == 0) wsDownSince = millis();
@@ -341,7 +377,7 @@ static void onLinkDown(const char* why) {
 
 static void forceReconnect(const char* why) {
   LOGF("[WSS] forcing reconnect: %s\n", why);
-  ws.disconnect();            // the library then reconnects by itself (see backoff below)
+  ws.disconnect();
   onLinkDown(why);
 }
 
@@ -350,13 +386,22 @@ static void handleServerText(const char* t) {
     registered = true; registerTries = 0;
     LOGLN("[AUTH] Device registered");
   } else if (strstr(t, "\"type\":\"floor\"")) {
-    if (strstr(t, "\"granted\"")) { floorGranted = true; floorDenied = false; LOGLN("[PTT] Floor granted"); }
-    else if (strstr(t, "\"busy\"")) { floorGranted = false; floorDenied = true; LOGLN("[PTT] Channel busy"); }
-    else if (strstr(t, "\"released\"")) {
-      if (floorGranted && pttPressed) { floorDenied = true; LOGLN("[PTT] Floor revoked by relay"); }  // timeout etc.; press again
+    if (strstr(t, "\"state\":\"free\"")) {
+      rxResetStream();
+      LOGLN("[RX] Remote PTT released; playback flushed");
+    } else if (strstr(t, "\"state\":\"granted\"")) {
+      floorGranted = true; floorDenied = false;
+      LOGLN("[PTT] Floor granted");
+    } else if (strstr(t, "\"state\":\"busy\"")) {
+      floorGranted = false; floorDenied = true;
+      LOGLN("[PTT] Channel busy");
+    } else if (strstr(t, "\"state\":\"released\"")) {
+      if (floorGranted && pttPressed) {
+        floorDenied = true;
+        LOGF("[PTT] Floor revoked by relay: %s\n", t);
+      }
       floorGranted = false;
     }
-    // "free" is a broadcast about other radios; nothing to do
   } else if (strstr(t, "\"type\":\"error\"")) {
     LOGF("[SERVER] %s\n", t);
   } else if (strstr(t, "\"type\":\"bye\"")) {
@@ -443,24 +488,48 @@ static uint32_t backoffFor(uint32_t downMs) {
   return base + (esp_random() % 1000);
 }
 
+static void buildWifiCandidates() {
+  wifiCandidateCount = 0;
+  wifiCandidateIndex = 0;
+  int count = WiFi.scanNetworks(false, true);
+  if (count < 0) {
+    vTaskDelay(pdMS_TO_TICKS(250));
+    count = WiFi.scanNetworks(false, true);
+  }
+  for (int i = 0; i < count && wifiCandidateCount < 8; ++i) {
+    String candidate = WiFi.SSID(i);
+    if (candidate.isEmpty() || candidate == WIFI_SSID) continue;
+    bool duplicate = false;
+    for (uint8_t j = 0; j < wifiCandidateCount; ++j) if (wifiCandidates[j] == candidate) { duplicate = true; break; }
+    if (!duplicate) wifiCandidates[wifiCandidateCount++] = candidate;
+  }
+  if (wifiCandidateCount == 0) wifiCandidates[wifiCandidateCount++] = WIFI_SSID;
+  LOGF("[WIFI] scan found %d other networks, %u candidates\n", count, (unsigned)wifiCandidateCount);
+  WiFi.scanDelete();
+}
+
+static void startWifiAttempt(uint32_t now) {
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false, false);
+  vTaskDelay(pdMS_TO_TICKS(250));
+  WiFi.mode(WIFI_STA);
+  if (wifiCandidateIndex >= wifiCandidateCount) buildWifiCandidates();
+  wifiTargetSsid = wifiCandidates[wifiCandidateIndex++];
+  LOGF("[WIFI] trying SSID: %s\n", wifiTargetSsid.c_str());
+  WiFi.begin(wifiTargetSsid.c_str(), WIFI_PASSWORD);
+  WiFi.setAutoReconnect(true);
+  wifiAttemptAt = now;
+}
 static void maintainWifi(uint32_t now) {
   if (WiFi.status() == WL_CONNECTED) {
-    if (wifiDownSince != 0) { LOGF("[WIFI] back online, IP %s RSSI %d\n", WiFi.localIP().toString().c_str(), WiFi.RSSI()); wifiDownSince = 0; }
+    if (wifiDownSince != 0) { LOGF("[WIFI] back online, SSID %s, IP %s RSSI %d\n", wifiTargetSsid.c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI()); wifiDownSince = 0; }
     return;
   }
   if (wifiDownSince == 0) { wifiDownSince = now; LOGF("[WIFI] connection lost (reason %u)\n", (unsigned)lastWifiReason); }
   if (wsConnected) forceReconnect("wifi lost");
-  if (now - wifiAttemptAt >= WIFI_RETRY_MS) {
-    wifiAttemptAt = now;
-    LOGLN("[WIFI] (re)connecting...");
-    WiFi.disconnect(false, false);
-    vTaskDelay(pdMS_TO_TICKS(100));
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  }
+  if (now - wifiAttemptAt >= WIFI_RETRY_MS) startWifiAttempt(now);
   if (now - wifiDownSince > WIFI_DOWN_REBOOT_MS) restartDevice("wifi down too long");
 }
-
 static void maintainWebSocket(uint32_t now) {
   if (!wsBegun) { if (!configError) wsStart(); return; }
 
@@ -496,22 +565,48 @@ static void maintainWebSocket(uint32_t now) {
 
 // Floor handling is a small state machine driven by the button; it re-requests the floor after every reconnect.
 static void pumpPtt(uint32_t now) {
-  bool want = pttPressed;
+  bool want = pttPressed && !txStopPressed;
   if (!(wsConnected && registered)) { txActive.store(false); return; }
-  if (!want) {
-    if (floorRequested) { sendPtt("stop"); floorRequested = false; }
-    floorGranted = false; floorDenied = false;
+
+  // A stop always gets priority over a new start. Retry at most once per 200 ms.
+  if (stopPending) {
+    if (stopLastAttemptAt == 0 || now - stopLastAttemptAt >= 200) {
+      stopLastAttemptAt = now;
+      if (sendPtt("stop")) {
+        stopPending = false;
+        stopLastAttemptAt = 0;
+      }
+    }
     txActive.store(false);
+    if (stopPending) return;
+  }
+
+  if (!want) {
+    if (floorRequested || floorGranted) {
+      stopPending = true;
+      stopLastAttemptAt = 0;
+      floorRequested = false;
+      floorGranted = false;
+      floorDenied = false;
+      txActive.store(false);
+    }
     return;
   }
-  if (!floorRequested && !floorDenied) { sendPtt("start"); floorRequested = true; floorReqAt = now; }
-  else if (floorRequested && !floorGranted && !floorDenied && now - floorReqAt > 3000) { sendPtt("start"); floorReqAt = now; }   // lost reply
+
+  if (!floorRequested && !floorDenied) {
+    if (sendPtt("start")) { floorRequested = true; floorReqAt = now; }
+  }
+  else if (floorRequested && !floorGranted && !floorDenied && now - floorReqAt > 3000) {
+    if (sendPtt("start")) floorReqAt = now;
+  }
   bool streaming = floorGranted && !floorDenied;
   if (streaming && !txActive.load()) { txRing.flushConsumer(); txActive.store(true); }
   else if (!streaming) txActive.store(false);
 }
 
 static void pumpTxAudio() {
+  // Final safety interlock: a released PTT can never send buffered microphone audio.
+  if (txStopPressed || !pttPressed || !floorGranted || floorDenied) txActive.store(false);
   if (!txActive.load()) { if (txRing.size()) txRing.flushConsumer(); return; }
   uint32_t avail = txRing.size();
   while (avail > TX_MAX_BACKLOG_FRAMES * FRAME_SAMPLES) {         // network stalled: keep latency bounded
@@ -569,6 +664,7 @@ void setup() {
   validateConfig();
 
   pinMode(PIN_PTT, INPUT_PULLUP);
+  pinMode(PIN_TX_STOP, INPUT_PULLUP);
   pinMode(PIN_RED, OUTPUT);
   pinMode(PIN_GREEN, OUTPUT);
   analogReadResolution(12);
@@ -603,6 +699,7 @@ void loop() {
   static uint32_t changedAt = 0, lastStatus = 0;
   uint32_t now = millis();
 
+  txStopPressed = digitalRead(PIN_TX_STOP) == LOW;
   bool r = digitalRead(PIN_PTT) == LOW;
   if (r != rawPressed) { rawPressed = r; changedAt = now; }
   if (now - changedAt >= 25 && stablePressed != rawPressed) {          // 25 ms debounce
@@ -620,8 +717,8 @@ void loop() {
 
   if (now - lastStatus >= 5000) {
     lastStatus = now;
-    LOGF("[STATUS] up=%lus wifi=%d wss=%d reg=%d floor=%d ptt=%d tx=%lu rx=%lu gaps=%lu plc=%lu late=%lu rxdrop=%lu underrun=%lu txdrop=%lu capovr=%lu reconn=%lu hardrst=%lu RSSI=%ld heap=%lu maxblk=%lu\n",
-      (unsigned long)(now / 1000), wifiOk, wsConnected, registered, floorGranted, pttPressed,
+    LOGF("[STATUS] up=%lus wifi=%d wss=%d reg=%d floor=%d ptt=%d txstop=%d denied=%d tx=%lu rx=%lu gaps=%lu plc=%lu late=%lu rxdrop=%lu underrun=%lu txdrop=%lu capovr=%lu reconn=%lu hardrst=%lu RSSI=%ld heap=%lu maxblk=%lu\n",
+      (unsigned long)(now / 1000), wifiOk, wsConnected, registered, floorGranted, pttPressed, txStopPressed, floorDenied,
       (unsigned long)statTxFrames, (unsigned long)statRxFrames, (unsigned long)statRxGaps, (unsigned long)statPlc, (unsigned long)statRxLate,
       (unsigned long)statRxDrops, (unsigned long)isrUnderruns, (unsigned long)statTxDrops, (unsigned long)statCapOverruns,
       (unsigned long)statReconnects, (unsigned long)statHardResets, wifiOk ? (long)WiFi.RSSI() : 0L,
