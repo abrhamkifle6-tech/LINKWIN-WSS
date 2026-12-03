@@ -1,11 +1,11 @@
-﻿services:
+services:
   - type: web
     name: linkwin-wss-relay
-    runtime: node
+    runtime: go
     plan: free
     rootDir: server
-    buildCommand: npm ci
-    startCommand: npm start
+    buildCommand: go build -o linkwin-relay .
+    startCommand: ./linkwin-relay
     healthCheckPath: /health
     envVars:
       - key: NODE_VERSION
