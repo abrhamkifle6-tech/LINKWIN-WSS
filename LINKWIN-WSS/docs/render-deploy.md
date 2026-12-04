@@ -3,10 +3,10 @@
 The repository root is the directory containing `render.yaml`, `server/`, `firmware/`, and `docs/`. In Render Web Service settings use:
 
 - Root Directory: `server`
-- Runtime: Go
-- Go version: `1.26`
-- Build command: `go build -o linkwin-relay .`
-- Start command: `./linkwin-relay`
+- Runtime: Node
+- Node version: `20`
+- Build command: `npm ci`
+- Start command: `npm start`
 - Health check: `/health`
 - Plan: Free for initial testing
 
@@ -21,8 +21,8 @@ After pushing a GitHub commit, open the Render service, select **Manual Deploy â
 
 ```powershell
 cd server
-go mod download
-go test ./...
+npm ci
+npm audit --audit-level=high
 $env:DEVICE_TOKEN="local-test-token"
 npm test
 npm start
