@@ -15,7 +15,7 @@
 #define USE_TLS 1
 #define TLS_VERIFY 0          // set 1 after pasting the real CA chain into root_ca.h
 #define LIB_DEBUG 0           // set 1 for WebSockets library debug output (slows the serial port)
-#define DAC_DIRECT_REG 0      // write the DAC register from the timer ISR; set 0 to use dacWrite() instead
+#define DAC_DIRECT_REG 1      // timer ISR uses the direct DAC register path; do not call dacWrite() from ISR
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -34,14 +34,30 @@
 #include "root_ca.h"
 #include "secrets.h"
 
+#ifndef LINKWIN_DEVICE_ID
+#define LINKWIN_DEVICE_ID ""
+#endif
+#ifndef LINKWIN_ROOM_ID
+#define LINKWIN_ROOM_ID "default"
+#endif
+#ifndef LINKWIN_FALLBACK_SSID_1
+#define LINKWIN_FALLBACK_SSID_1 ""
+#endif
+#ifndef LINKWIN_FALLBACK_SSID_2
+#define LINKWIN_FALLBACK_SSID_2 ""
+#endif
+#ifndef LINKWIN_FALLBACK_SSID_3
+#define LINKWIN_FALLBACK_SSID_3 ""
+#endif
+
 // ------------------------------------------------------------------ configuration
 static const char* WIFI_SSID = WIFI_SSID_SECRET;
 static const char* WIFI_PASSWORD = WIFI_PASSWORD_SECRET;
 static const char* WS_HOST = "linkwin-wss-1.onrender.com";
 static const uint16_t WS_PORT = USE_TLS ? 443 : 10000;
 static const char* WS_PATH = "/ws";
-static const char* DEVICE_ID = "radio-b";
-static const char* ROOM_ID = "default";
+static String deviceId;
+static const char* ROOM_ID = LINKWIN_ROOM_ID;
 
 constexpr uint8_t PIN_MIC = 34;
 constexpr uint8_t PIN_DAC = 25;
@@ -114,6 +130,14 @@ static const char* resetReasonName(esp_reset_reason_t r) {
 }
 
 static bool rootCaConfigured() { return strstr(ROOT_CA_PEM, "BEGIN CERTIFICATE") != nullptr; }
+
+static void initDeviceId() {
+  if (LINKWIN_DEVICE_ID[0] != 0) { deviceId = LINKWIN_DEVICE_ID; return; }
+  const uint64_t mac = ESP.getEfuseMac();
+  char id[16];
+  snprintf(id, sizeof(id), "radio-%02X%02X%02X", (unsigned)((mac >> 16) & 0xff), (unsigned)((mac >> 8) & 0xff), (unsigned)(mac & 0xff));
+  deviceId = id;
+}
 
 // ------------------------------------------------------------------ lock-free single-producer/single-consumer ring
 // head is written only by the producer, tail only by the consumer; safe across cores and ISRs.
@@ -320,9 +344,13 @@ void captureTask(void*) {
 
 // ------------------------------------------------------------------ network task (owns WiFi + the WebSocket)
 static uint32_t lastRxAt = 0, lastHeartbeatAt = 0, registerSentAt = 0, floorReqAt = 0;
+static uint32_t pttNextId = 0, currentStartId = 0, currentStopId = 0, lastFloorReplyId = 0, staleFloorReplyCount = 0;
 static uint32_t wsDownSince = 0, wifiDownSince = 0, wifiAttemptAt = 0, lastHardResetAt = 0, lastBackoffUpdate = 0, heapLowSince = 0;
 static uint8_t registerTries = 0;
 static bool floorRequested = false;
+static bool startRequestActive = false;
+static bool startAccepted = false;
+static bool previousWant = false;
 static bool stopPending = false;
 static uint32_t stopLastAttemptAt = 0;
 static uint32_t lastPttControlAt = 0;
@@ -331,8 +359,8 @@ static uint8_t txFrame[FRAME_BYTES];
 static bool wsBegun = false;
 static volatile uint8_t lastWifiReason = 0;
 static String wifiTargetSsid;
-static String wifiCandidates[8];
-static uint8_t wifiCandidateCount = 0, wifiCandidateIndex = 0;
+static String wifiCandidates[128];
+static uint16_t wifiCandidateCount = 0, wifiCandidateIndex = 0;
 
 static bool sendTextOk(const char* msg) {
   return wsConnected && ws.sendTXT(msg);
@@ -344,23 +372,23 @@ static void sendText(const char* msg) {
 
 static void sendRegister() {
   char msg[128];
-  snprintf(msg, sizeof(msg), "{\"type\":\"register\",\"deviceId\":\"%s\",\"room\":\"%s\"}", DEVICE_ID, ROOM_ID);
+  snprintf(msg, sizeof(msg), "{\"type\":\"register\",\"deviceId\":\"%s\",\"room\":\"%s\"}", deviceId.c_str(), ROOM_ID);
   sendText(msg);
   registerSentAt = millis();
 }
 
-static bool sendPtt(const char* state) {
+static bool sendPtt(const char* state, uint32_t id) {
   const uint32_t now = millis();
   if (lastPttControlAt != 0 && now - lastPttControlAt < 334) {
     LOGF("[PTT] %s deferred by control rate limit\n", state);
     return false;
   }
   lastPttControlAt = now;
-  char msg[64];
-  snprintf(msg, sizeof(msg), "{\"type\":\"ptt\",\"state\":\"%s\"}", state);
-  LOGF("[PTT] -> %s\n", state);
+  char msg[96];
+  snprintf(msg, sizeof(msg), "{\"type\":\"ptt\",\"state\":\"%s\",\"id\":%lu}", state, (unsigned long)id);
+  LOGF("[PTT] -> %s id=%lu\n", state, (unsigned long)id);
   bool ok = sendTextOk(msg);
-  if (!ok) LOGF("[PTT] sendTXT failed for %s\n", state);
+  if (!ok) LOGF("[PTT] sendTXT failed for %s id=%lu\n", state, (unsigned long)id);
   return ok;
 }
 
@@ -368,8 +396,8 @@ static bool sendPtt(const char* state) {
 static void onLinkDown(const char* why) {
   if (wsConnected) LOGF("[WSS] link down: %s\n", why);
   wsConnected = false; registered = false;
-  floorRequested = false; floorGranted = false; floorDenied = false;
-  stopPending = false; stopLastAttemptAt = 0; lastPttControlAt = 0;
+  floorRequested = false; floorGranted = false; floorDenied = false; startRequestActive = false; startAccepted = false; previousWant = false;
+  stopPending = false; stopLastAttemptAt = 0; lastPttControlAt = 0; currentStartId = 0; currentStopId = 0;
   txActive.store(false);
   rxResetStream();
   if (wsDownSince == 0) wsDownSince = millis();
@@ -381,34 +409,72 @@ static void forceReconnect(const char* why) {
   onLinkDown(why);
 }
 
+static bool readJsonUint32(const char* t, const char* key, uint32_t& out) {
+  char needle[24]; snprintf(needle, sizeof(needle), "\"%s\":", key);
+  const char* p = strstr(t, needle); if (!p) return false; p += strlen(needle);
+  while (*p == ' ' || *p == '\t') ++p;
+  if (*p < '0' || *p > '9') return false;
+  out = strtoul(p, nullptr, 10); return true;
+}
+static bool readJsonBool(const char* t, const char* key, bool& out) {
+  char needle[32]; snprintf(needle, sizeof(needle), "\"%s\":", key);
+  const char* p = strstr(t, needle); if (!p) return false; p += strlen(needle);
+  while (*p == ' ' || *p == '\t') ++p;
+  if (strncmp(p, "true", 4) == 0) { out = true; return true; }
+  if (strncmp(p, "false", 5) == 0) { out = false; return true; }
+  return false;
+}
+static void handleHeartbeatAck(const char* t) {
+  bool youHaveFloor = false;
+  if (!readJsonBool(t, "youHaveFloor", youHaveFloor)) return;
+  if (!pttPressed && youHaveFloor) {
+    if (!stopPending) currentStopId = ++pttNextId;
+    stopPending = true; txActive.store(false);
+    LOGF("[PTT] heartbeat says floor held while button is up; queuing stop id=%lu\n", (unsigned long)currentStopId);
+  } else if (pttPressed && startAccepted && !youHaveFloor) {
+    floorRequested = false; floorGranted = false; floorDenied = false;
+    startRequestActive = false; startAccepted = false; txActive.store(false);
+    LOGF("[PTT] heartbeat says floor is not held; cleared local floor state\n");
+  }
+}
+static bool floorReplyIdAccepted(const char* t, bool allowLegacy) {
+  uint32_t id = 0;
+  if (!readJsonUint32(t, "id", id)) return allowLegacy;
+  lastFloorReplyId = id;
+  if (id != currentStartId) { ++staleFloorReplyCount; LOGF("[PTT] stale floor reply ignored id=%lu current=%lu\n", (unsigned long)id, (unsigned long)currentStartId); return false; }
+  return true;
+}
 static void handleServerText(const char* t) {
   if (strstr(t, "\"type\":\"registered\"")) {
-    registered = true; registerTries = 0;
-    LOGLN("[AUTH] Device registered");
+    registered = true; registerTries = 0; LOGLN("[AUTH] Device registered");
+  } else if (strstr(t, "\"type\":\"heartbeat_ack\"")) {
+    handleHeartbeatAck(t);
   } else if (strstr(t, "\"type\":\"floor\"")) {
     if (strstr(t, "\"state\":\"free\"")) {
-      rxResetStream();
+      rxResetStream(); floorDenied = false;
       LOGLN("[RX] Remote PTT released; playback flushed");
     } else if (strstr(t, "\"state\":\"granted\"")) {
-      floorGranted = true; floorDenied = false;
+      if (!floorReplyIdAccepted(t, true)) return;
+      floorGranted = true; floorDenied = false; floorRequested = false; startRequestActive = true; startAccepted = true;
       LOGLN("[PTT] Floor granted");
     } else if (strstr(t, "\"state\":\"busy\"")) {
-      floorGranted = false; floorDenied = true;
+      if (!floorReplyIdAccepted(t, true)) return;
+      floorGranted = false; floorDenied = true; floorRequested = false; startRequestActive = false; startAccepted = false; txActive.store(false);
       LOGLN("[PTT] Channel busy");
     } else if (strstr(t, "\"state\":\"released\"")) {
-      if (floorGranted && pttPressed) {
-        floorDenied = true;
-        LOGF("[PTT] Floor revoked by relay: %s\n", t);
-      }
-      floorGranted = false;
+      uint32_t id = 0;
+      if (readJsonUint32(t, "id", id)) { lastFloorReplyId = id; if (id != currentStopId) { ++staleFloorReplyCount; LOGF("[PTT] stale release reply ignored id=%lu current=%lu\n", (unsigned long)id, (unsigned long)currentStopId); return; } }
+      floorRequested = false; floorGranted = false; startRequestActive = false; startAccepted = false; stopPending = false; txActive.store(false);
+      floorDenied = pttPressed;
+      if (floorDenied) LOGF("[PTT] Floor revoked by relay: %s\n", t); else LOGLN("[PTT] Floor released");
     }
   } else if (strstr(t, "\"type\":\"error\"")) {
+    if (strstr(t, "replaced_by_new_connection")) { LOGLN("[WSS] replaced_by_new_connection; backing off 30 seconds"); floorRequested = false; floorGranted = false; floorDenied = false; startRequestActive = false; startAccepted = false; stopPending = false; txActive.store(false); ws.disconnect(); vTaskDelay(pdMS_TO_TICKS(30000)); }
     LOGF("[SERVER] %s\n", t);
   } else if (strstr(t, "\"type\":\"bye\"")) {
     LOGLN("[SERVER] relay is restarting; will reconnect");
   }
 }
-
 void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
     case WStype_CONNECTED:
@@ -488,26 +554,23 @@ static uint32_t backoffFor(uint32_t downMs) {
   return base + (esp_random() % 1000);
 }
 
+static void addWifiCandidate(const String& ssid) {
+  if (ssid.isEmpty() || wifiCandidateCount >= 128) return;
+  for (uint8_t i = 0; i < wifiCandidateCount; ++i) if (wifiCandidates[i] == ssid) return;
+  wifiCandidates[wifiCandidateCount++] = ssid;
+}
+
 static void buildWifiCandidates() {
   wifiCandidateCount = 0;
   wifiCandidateIndex = 0;
+  // The configured network is always attempted first.
+  addWifiCandidate(String(WIFI_SSID));
   int count = WiFi.scanNetworks(false, true);
-  if (count < 0) {
-    vTaskDelay(pdMS_TO_TICKS(250));
-    count = WiFi.scanNetworks(false, true);
-  }
-  for (int i = 0; i < count && wifiCandidateCount < 8; ++i) {
-    String candidate = WiFi.SSID(i);
-    if (candidate.isEmpty() || candidate == WIFI_SSID) continue;
-    bool duplicate = false;
-    for (uint8_t j = 0; j < wifiCandidateCount; ++j) if (wifiCandidates[j] == candidate) { duplicate = true; break; }
-    if (!duplicate) wifiCandidates[wifiCandidateCount++] = candidate;
-  }
-  if (wifiCandidateCount == 0) wifiCandidates[wifiCandidateCount++] = WIFI_SSID;
-  LOGF("[WIFI] scan found %d other networks, %u candidates\n", count, (unsigned)wifiCandidateCount);
+  if (count < 0) count = 0;
+  for (int i = 0; i < count && wifiCandidateCount < 128; ++i) addWifiCandidate(WiFi.SSID(i));
+  LOGF("[WIFI] scan found %d networks; %u candidates\n", count, (unsigned)wifiCandidateCount);
   WiFi.scanDelete();
 }
-
 static void startWifiAttempt(uint32_t now) {
   WiFi.setAutoReconnect(false);
   WiFi.disconnect(false, false);
@@ -564,46 +627,46 @@ static void maintainWebSocket(uint32_t now) {
 }
 
 // Floor handling is a small state machine driven by the button; it re-requests the floor after every reconnect.
+static void queueStop() {
+  if (!stopPending) currentStopId = ++pttNextId;
+  stopPending = true;
+  floorRequested = false; floorGranted = false; floorDenied = false;
+  startRequestActive = false; startAccepted = false; currentStartId = 0; txActive.store(false);
+}
 static void pumpPtt(uint32_t now) {
-  bool want = pttPressed && !txStopPressed;
+  const bool want = pttPressed && !txStopPressed;
+  if (want && !previousWant) {
+    floorDenied = false;
+    if (!stopPending) { floorRequested = false; floorGranted = false; startRequestActive = false; startAccepted = false; txActive.store(false); }
+  }
+  previousWant = want;
   if (!(wsConnected && registered)) { txActive.store(false); return; }
 
-  // A stop always gets priority over a new start. Retry at most once per 200 ms.
   if (stopPending) {
     if (stopLastAttemptAt == 0 || now - stopLastAttemptAt >= 200) {
       stopLastAttemptAt = now;
-      if (sendPtt("stop")) {
-        stopPending = false;
-        stopLastAttemptAt = 0;
-      }
+      if (sendPtt("stop", currentStopId)) { stopPending = false; stopLastAttemptAt = 0; }
     }
     txActive.store(false);
     if (stopPending) return;
   }
 
   if (!want) {
-    if (floorRequested || floorGranted) {
-      stopPending = true;
-      stopLastAttemptAt = 0;
-      floorRequested = false;
-      floorGranted = false;
-      floorDenied = false;
-      txActive.store(false);
-    }
+    if (floorRequested || floorGranted || floorDenied || startRequestActive || startAccepted) queueStop();
     return;
   }
 
-  if (!floorRequested && !floorDenied) {
-    if (sendPtt("start")) { floorRequested = true; floorReqAt = now; }
+  if (!startRequestActive && !floorGranted && !floorDenied) {
+    const uint32_t id = ++pttNextId;
+    currentStartId = id;
+    if (sendPtt("start", id)) { startRequestActive = true; floorRequested = true; floorReqAt = now; }
+  } else if (startRequestActive && floorRequested && !floorGranted && !floorDenied && now - floorReqAt > 3000) {
+    if (sendPtt("start", currentStartId)) floorReqAt = now;
   }
-  else if (floorRequested && !floorGranted && !floorDenied && now - floorReqAt > 3000) {
-    if (sendPtt("start")) floorReqAt = now;
-  }
-  bool streaming = floorGranted && !floorDenied;
+  const bool streaming = want && startAccepted && floorGranted && currentStartId != 0 && !floorDenied;
   if (streaming && !txActive.load()) { txRing.flushConsumer(); txActive.store(true); }
   else if (!streaming) txActive.store(false);
 }
-
 static void pumpTxAudio() {
   // Final safety interlock: a released PTT can never send buffered microphone audio.
   if (txStopPressed || !pttPressed || !floorGranted || floorDenied) txActive.store(false);
@@ -658,6 +721,8 @@ static void validateConfig() {
 void setup() {
   Serial.begin(115200);
   logMutex = xSemaphoreCreateMutex();
+  initDeviceId();
+  LOGF("[IDENTITY] deviceId=%s room=%s\n", deviceId.c_str(), ROOM_ID);
   ++bootCount;
   LOGF("\n=== LINKWIN WSS PTT v2 === boot #%lu, reset reason: %s, previous restart: %s\n", (unsigned long)bootCount, resetReasonName(esp_reset_reason()), restartWhy[0] ? restartWhy : "-");
   restartWhy[0] = 0;
@@ -705,6 +770,7 @@ void loop() {
   if (now - changedAt >= 25 && stablePressed != rawPressed) {          // 25 ms debounce
     stablePressed = rawPressed;
     pttPressed = stablePressed;
+    LOGF("[BTN] PTT %s raw GPIO13=%d\n", stablePressed ? "DOWN" : "UP", digitalRead(PIN_PTT));
     rxFlushEpoch.fetch_add(1);                                         // drop stale playback on every transition
   }
 
@@ -717,8 +783,9 @@ void loop() {
 
   if (now - lastStatus >= 5000) {
     lastStatus = now;
-    LOGF("[STATUS] up=%lus wifi=%d wss=%d reg=%d floor=%d ptt=%d txstop=%d denied=%d tx=%lu rx=%lu gaps=%lu plc=%lu late=%lu rxdrop=%lu underrun=%lu txdrop=%lu capovr=%lu reconn=%lu hardrst=%lu RSSI=%ld heap=%lu maxblk=%lu\n",
+    LOGF("[STATUS] up=%lus wifi=%d wss=%d reg=%d floor=%d ptt=%d txstop=%d denied=%d lastid=%lu stale=%lu tx=%lu rx=%lu gaps=%lu plc=%lu late=%lu rxdrop=%lu underrun=%lu txdrop=%lu capovr=%lu reconn=%lu hardrst=%lu RSSI=%ld heap=%lu maxblk=%lu\n",
       (unsigned long)(now / 1000), wifiOk, wsConnected, registered, floorGranted, pttPressed, txStopPressed, floorDenied,
+      (unsigned long)lastFloorReplyId, (unsigned long)staleFloorReplyCount,
       (unsigned long)statTxFrames, (unsigned long)statRxFrames, (unsigned long)statRxGaps, (unsigned long)statPlc, (unsigned long)statRxLate,
       (unsigned long)statRxDrops, (unsigned long)isrUnderruns, (unsigned long)statTxDrops, (unsigned long)statCapOverruns,
       (unsigned long)statReconnects, (unsigned long)statHardResets, wifiOk ? (long)WiFi.RSSI() : 0L,

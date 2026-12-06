@@ -16,7 +16,7 @@ Register once after every successful connection:
 {"type":"register","deviceId":"radio-a","room":"default"}
 ```
 
-IDs are 1–32 characters matching `[A-Za-z0-9_-]+`. The same device ID cannot be registered twice in one room.
+IDs are 1–32 characters matching `[A-Za-z0-9_-]+`. If a second connection registers the same device ID and room, the newest connection replaces the old one and any held floor is released.
 
 Heartbeat, every 10 seconds:
 
@@ -27,11 +27,11 @@ Heartbeat, every 10 seconds:
 PTT start/stop:
 
 ```json
-{"type":"ptt","state":"start"}
-{"type":"ptt","state":"stop"}
+{"type":"ptt","state":"start","id":17}
+{"type":"ptt","state":"stop","id":18}
 ```
 
-The server replies with `floor/granted`, `floor/busy`, `floor/released`, and broadcasts `floor/free`, `talking`, and `presence` events to room peers. Malformed JSON, invalid identities, unauthorized PTT, invalid frames, and rate-limit violations receive an error and close the connection.
+The optional numeric `id` is echoed in `floor` replies. A `stop` always receives a `floor/released` acknowledgement, even if that connection did not hold the floor. A busy reply includes the current holder deviceId. Heartbeat acknowledgements include `holder` and `youHaveFloor` for resynchronization. Server-initiated revocations omit `id` and include their `reason`. Malformed JSON, invalid identities, unauthorized PTT, invalid frames, and strict control violations receive an error and close the connection; heartbeat/PTT bursts are dropped softly.
 
 ## Binary audio frame
 

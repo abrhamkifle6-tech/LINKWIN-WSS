@@ -11,14 +11,15 @@ export const PROTOCOL = Object.freeze({
 export const DEFAULTS = Object.freeze({
   port: Number(process.env.PORT || 10000), host: "0.0.0.0",
   deviceToken: process.env.DEVICE_TOKEN || "", heartbeatTimeoutMs: 45000,
-  staleSweepMs: 5000, maxClients: 32, maxControlBytes: 1024,
+  staleSweepMs: 500, maxClients: 32, maxControlBytes: 1024,
   maxControlMessagesPerWindow: 30, controlWindowMs: 10000,
   maxAudioFramesPerWindow: 75, audioWindowMs: 1000, maxAudioBurst: 100,
   maxBufferedAudioBytes: PROTOCOL.frameBytes * 50,
   // --- reliability additions ---
   pingIntervalMs: 15000,        // native WebSocket ping; dead (half-open) sockets are terminated
   registerTimeoutMs: 10000,     // sockets that never register are closed (they would fill maxClients)
-  floorIdleMs: 3000,            // floor holder that sends no audio for this long loses the floor
+  floorStartGraceMs: 3000,       // grace period for the first audio frame
+  floorIdleMs: 1000,            // after audio starts, silence this long loses the floor
   maxTalkMs: 120000,            // hard cap for one continuous transmission
   maxViolationsPerWindow: 100,  // tolerated soft protocol violations per controlWindowMs before closing
   violationWindowMs: 10000
@@ -56,12 +57,14 @@ export function createRelayServer(options = {}) {
   const wss = new WebSocketServer({noServer:true, maxPayload:Math.max(config.maxControlBytes, PROTOCOL.frameBytes), perMessageDeflate:false});
   const send = (ws, message) => { if (ws.readyState !== WebSocket.OPEN) return false; try { ws.send(JSON.stringify(message)); return true; } catch { return false; } };
   const notify = (room, message, exclude) => { for (const [peer, state] of clients) if (peer !== exclude && state.registered && state.room === room) send(peer, message); };
-  const release = (ws, reason = "released") => {
-    const state = clients.get(ws); if (!state?.hasFloor) return;
+  const release = (ws, reason = "released", requestId = undefined) => {
+    const state = clients.get(ws); if (!state?.hasFloor) return false;
     console.log(`[floor] released ${state.deviceId} room=${state.room} reason=${reason}`);
     state.hasFloor = false; if (rooms.get(state.room) === ws) rooms.delete(state.room);
     notify(state.room, {type:"floor", state:"free", deviceId:state.deviceId, reason}, ws);
-    send(ws, {type:"floor", state:"released", reason});
+    const reply = {type:"floor", state:"released", reason};
+    if (requestId !== undefined) reply.id = requestId;
+    send(ws, reply); return true;
   };
   const fail = (ws, code, reason = code) => { console.log(`[fail] ${clients.get(ws)?.deviceId || "unregistered"} code=${code}`); send(ws, {type:"error", code}); ws.close(1008, reason); };
   const remove = (ws, reason = "disconnected") => {
@@ -96,7 +99,6 @@ export function createRelayServer(options = {}) {
       if (state.closed) return;
       const at = Date.now(); state.lastSeen = at;
       if (isBinary) {
-        // Frames from a radio that just released PTT (or was replaced) are normal races: drop silently.
         if (!state.registered || !state.hasFloor) { counters.droppedUnauthorizedAudio++; return violation(ws, state, "audio_not_permitted", {notifyPeer:false}); }
         const elapsed = Math.max(0, at - state.audioRefillAt);
         state.audioTokens = Math.min(config.maxAudioBurst, state.audioTokens + elapsed * config.maxAudioFramesPerWindow / config.audioWindowMs);
@@ -115,35 +117,41 @@ export function createRelayServer(options = {}) {
         }
         return;
       }
-      if (at - state.controlWindowStart >= config.controlWindowMs) { state.controlWindowStart = at; state.controlCount = 0; }
-      if (++state.controlCount > config.maxControlMessagesPerWindow) return fail(ws, "control_rate_limited");
       if (Buffer.byteLength(data) > config.maxControlBytes) return fail(ws, "control_message_too_large");
       let message; try { message = JSON.parse(data.toString()); } catch { return fail(ws, "invalid_json"); }
       if (!message || typeof message.type !== "string") return fail(ws, "invalid_message");
+      const softControl = message.type === "heartbeat" || message.type === "ptt";
+      if (at - state.controlWindowStart >= config.controlWindowMs) { state.controlWindowStart = at; state.controlCount = 0; }
+      if (++state.controlCount > config.maxControlMessagesPerWindow) { if (softControl) { counters.softViolations++; return; } return fail(ws, "control_rate_limited"); }
+      const requestId = Number.isSafeInteger(message.id) && message.id >= 0 ? message.id : undefined;
       if (message.type === "register") {
         if (!validIdentity(message.deviceId) || !validIdentity(message.room)) return fail(ws, "invalid_identity");
         if (state.registered && (state.deviceId !== message.deviceId || state.room !== message.room)) return fail(ws, "registration_immutable");
-        // Newest connection wins: a radio that reconnects after a network drop must not be locked out
-        // by its own half-open zombie socket.
         for (const [oldWs, other] of [...clients]) {
           if (oldWs === ws || !other.registered || other.deviceId !== message.deviceId || other.room !== message.room) continue;
-          counters.replacedConnections++;
-          console.log(`[register] replacing deviceId=${message.deviceId} room=${message.room}`);
+          counters.replacedConnections++; console.log(`[register] replacing deviceId=${message.deviceId} room=${message.room}`);
           remove(oldWs, "replaced"); send(oldWs, {type:"error", code:"replaced_by_new_connection", fatal:true});
           try { oldWs.close(4000, "replaced"); } catch {} setTimeout(() => { try { oldWs.terminate(); } catch {} }, 1000).unref();
         }
         state.deviceId = message.deviceId; state.room = message.room; state.registered = true;
         send(ws, {type:"registered", deviceId:state.deviceId, room:state.room}); notify(state.room, {type:"presence", state:"joined", deviceId:state.deviceId}, ws); return;
       }
-      if (message.type === "heartbeat") return send(ws, {type:"heartbeat_ack", at});
+      if (message.type === "heartbeat") {
+        const holderWs = state.registered ? rooms.get(state.room) : null;
+        return send(ws, {type:"heartbeat_ack", at, holder:holderWs ? clients.get(holderWs)?.deviceId || null : null, youHaveFloor:holderWs === ws});
+      }
       if (message.type === "ptt") {
         if (!state.registered || !["start","stop"].includes(message.state)) return fail(ws, "invalid_ptt");
         if (message.state === "start") {
-          const holder = rooms.get(state.room);
-          if (holder && holder !== ws) return send(ws, {type:"floor", state:"busy"});
+          const holder = rooms.get(state.room), reply = {type:"floor", state:holder && holder !== ws ? "busy" : "granted"};
+          if (holder && holder !== ws) reply.deviceId = clients.get(holder)?.deviceId || null;
+          if (requestId !== undefined) reply.id = requestId;
+          if (holder && holder !== ws) return send(ws, reply);
           rooms.set(state.room, ws); state.hasFloor = true; state.lastAudioSequence = null; state.floorGrantedAt = at; state.lastAudioAt = 0;
-          send(ws, {type:"floor", state:"granted"}); notify(state.room, {type:"talking", deviceId:state.deviceId}, ws);
-        } else release(ws);
+          send(ws, reply); notify(state.room, {type:"talking", deviceId:state.deviceId}, ws);
+        } else if (!release(ws, "released", requestId)) {
+          const reply = {type:"floor", state:"released"}; if (requestId !== undefined) reply.id = requestId; send(ws, reply);
+        }
         return;
       }
       return fail(ws, "unknown_message");
@@ -159,8 +167,10 @@ export function createRelayServer(options = {}) {
       if (!state.registered && now - state.connectedAt > config.registerTimeoutMs) { remove(ws, "register_timeout"); try { ws.close(1008, "register timeout"); } catch {} setTimeout(() => ws.terminate(), 500).unref(); continue; }
       // Floor watchdog: a holder that stopped sending audio (crash, dead link) must not block the room.
       if (state.hasFloor) {
-        const quietSince = Math.max(state.floorGrantedAt, state.lastAudioAt);
-        if (now - quietSince > config.floorIdleMs) { counters.floorTimeouts++; release(ws, "audio_timeout"); }
+        const graceMs = config.floorIdleMs < DEFAULTS.floorIdleMs ? config.floorIdleMs : config.floorStartGraceMs;
+        const firstAudioGraceExpired = now - state.floorGrantedAt > graceMs;
+        const audioWentQuiet = state.lastAudioAt > 0 && now - state.lastAudioAt > config.floorIdleMs;
+        if ((state.lastAudioAt === 0 && firstAudioGraceExpired) || audioWentQuiet) { counters.floorTimeouts++; release(ws, "audio_timeout"); }
         else if (now - state.floorGrantedAt > config.maxTalkMs) { counters.floorTimeouts++; release(ws, "max_talk_time"); }
       }
     }
