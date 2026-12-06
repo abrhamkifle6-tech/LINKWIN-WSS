@@ -1,5 +1,7 @@
 import http from "node:http";
 import crypto from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { URL } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
 
@@ -39,6 +41,8 @@ const sequenceAdvanced = (previous, current) => previous === null || (((current 
 export function createRelayServer(options = {}) {
   const config = {...DEFAULTS, ...options}, clients = new Map(), rooms = new Map();
   let shuttingDown = false;
+  const dashboardClients = new Set();
+  const dashboardPath = fileURLToPath(new URL("../public/index.html", import.meta.url));
   const counters = {replacedConnections:0, floorTimeouts:0, droppedUnauthorizedAudio:0, softViolations:0, deadSocketsTerminated:0};
   const metrics = () => ({
     connectedDevices: [...clients.values()].filter(c => c.registered).length,
@@ -46,10 +50,30 @@ export function createRelayServer(options = {}) {
     activeTalkers: [...rooms.values()].filter(Boolean).length,
     ...counters
   });
+  const dashboardState = () => ({
+    timestamp: new Date().toISOString(), metrics: metrics(),
+    devices: [...clients.values()].filter(c => c.registered).map(c => ({
+      deviceId: c.deviceId, room: c.room, hasFloor: c.hasFloor,
+      connectedForSeconds: Math.max(0, Math.floor((Date.now() - c.connectedAt) / 1000)),
+      lastSeenSeconds: Math.max(0, Math.floor((Date.now() - c.lastSeen) / 1000)),
+      lastAudioSeconds: c.lastAudioAt ? Math.max(0, Math.floor((Date.now() - c.lastAudioAt) / 1000)) : null
+    })).sort((a,b) => a.deviceId.localeCompare(b.deviceId))
+  });
+  const broadcastDashboard = () => {
+    const payload = `data: ${JSON.stringify(dashboardState())}\n\n`;
+    for (const res of dashboardClients) { try { res.write(payload); } catch { dashboardClients.delete(res); } }
+  };
   const server = http.createServer((req, res) => {
     const u = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-    if (req.method === "GET" && (u.pathname === "/" || u.pathname === "/health")) return json(res, 200, {ok:true, service:"linkwin-wss-relay", uptimeSeconds:Math.floor(process.uptime()), ...metrics(), timestamp:new Date().toISOString()});
+    if (req.method === "GET" && u.pathname === "/") { res.writeHead(200, {"content-type":"text/html; charset=utf-8","cache-control":"no-store"}); return res.end(readFileSync(dashboardPath)); }
+    if (req.method === "GET" && u.pathname === "/health") return json(res, 200, {ok:true, service:"linkwin-wss-relay", uptimeSeconds:Math.floor(process.uptime()), ...metrics(), timestamp:new Date().toISOString()});
     if (req.method === "GET" && u.pathname === "/metrics") return json(res, 200, metrics());
+    if (req.method === "GET" && u.pathname === "/api/state") return json(res, 200, dashboardState());
+    if (req.method === "GET" && u.pathname === "/events") {
+      res.writeHead(200, {"content-type":"text/event-stream; charset=utf-8","cache-control":"no-cache, no-store","connection":"keep-alive","access-control-allow-origin":"*"});
+      dashboardClients.add(res); res.write(`data: ${JSON.stringify(dashboardState())}\n\n`);
+      req.on("close", () => dashboardClients.delete(res)); return;
+    }
     return json(res, 404, {ok:false, error:"not_found"});
   });
   // Render's proxy keeps connections idle longer than Node's 5s default; avoids sporadic 502s.
@@ -64,14 +88,14 @@ export function createRelayServer(options = {}) {
     notify(state.room, {type:"floor", state:"free", deviceId:state.deviceId, reason}, ws);
     const reply = {type:"floor", state:"released", reason};
     if (requestId !== undefined) reply.id = requestId;
-    send(ws, reply); return true;
+    send(ws, reply); broadcastDashboard(); return true;
   };
   const fail = (ws, code, reason = code) => { console.log(`[fail] ${clients.get(ws)?.deviceId || "unregistered"} code=${code}`); send(ws, {type:"error", code}); ws.close(1008, reason); };
   const remove = (ws, reason = "disconnected") => {
     const state = clients.get(ws); if (!state) return;
     release(ws, reason); if (state.registered) notify(state.room, {type:"presence", state:"left", deviceId:state.deviceId}, ws);
     state.registered = false; state.hasFloor = false; state.closed = true;
-    clients.delete(ws);
+    clients.delete(ws); broadcastDashboard();
   };
   // Non-fatal protocol problem: drop the frame, tell the radio (at most once per second), and only
   // disconnect it when it keeps misbehaving. A single late audio frame must never cost a connection.
@@ -134,7 +158,7 @@ export function createRelayServer(options = {}) {
           try { oldWs.close(4000, "replaced"); } catch {} setTimeout(() => { try { oldWs.terminate(); } catch {} }, 1000).unref();
         }
         state.deviceId = message.deviceId; state.room = message.room; state.registered = true;
-        send(ws, {type:"registered", deviceId:state.deviceId, room:state.room}); notify(state.room, {type:"presence", state:"joined", deviceId:state.deviceId}, ws); return;
+        send(ws, {type:"registered", deviceId:state.deviceId, room:state.room}); notify(state.room, {type:"presence", state:"joined", deviceId:state.deviceId}, ws); broadcastDashboard(); return;
       }
       if (message.type === "heartbeat") {
         const holderWs = state.registered ? rooms.get(state.room) : null;
@@ -148,7 +172,7 @@ export function createRelayServer(options = {}) {
           if (requestId !== undefined) reply.id = requestId;
           if (holder && holder !== ws) return send(ws, reply);
           rooms.set(state.room, ws); state.hasFloor = true; state.lastAudioSequence = null; state.floorGrantedAt = at; state.lastAudioAt = 0;
-          send(ws, reply); notify(state.room, {type:"talking", deviceId:state.deviceId}, ws);
+          send(ws, reply); notify(state.room, {type:"talking", deviceId:state.deviceId}, ws); broadcastDashboard();
         } else if (!release(ws, "released", requestId)) {
           const reply = {type:"floor", state:"released"}; if (requestId !== undefined) reply.id = requestId; send(ws, reply);
         }
@@ -176,6 +200,8 @@ export function createRelayServer(options = {}) {
     }
   }, config.staleSweepMs);
   sweep.unref();
+  const dashboardPulse = setInterval(broadcastDashboard, 2000);
+  dashboardPulse.unref();
   // Native ping/pong finds half-open TCP connections (radio lost WiFi without a FIN) much sooner than 45 s.
   const pinger = setInterval(() => {
     for (const [ws, state] of [...clients]) {
@@ -185,7 +211,7 @@ export function createRelayServer(options = {}) {
   }, config.pingIntervalMs);
   pinger.unref();
   async function start() { await new Promise((resolve, reject) => { server.once("error", reject); server.listen(config.port, config.host, resolve); }); const address = server.address(); console.log(`[linkwin] HTTP + WSS listening on ${config.host}:${typeof address === "object" ? address.port : config.port}`); if (!config.deviceToken) console.warn("[linkwin] WARNING: DEVICE_TOKEN is empty; WS upgrades will be rejected."); return address; }
-  async function close() { shuttingDown = true; clearInterval(sweep); clearInterval(pinger); for (const ws of wss.clients) { send(ws, {type:"bye", reason:"server_restart"}); ws.close(1001, "server shutdown"); } if (server.listening) await new Promise(resolve => server.close(resolve)); }
+  async function close() { shuttingDown = true; clearInterval(sweep); clearInterval(pinger); clearInterval(dashboardPulse); for (const res of dashboardClients) { try { res.end(); } catch {} } dashboardClients.clear(); for (const ws of wss.clients) { send(ws, {type:"bye", reason:"server_restart"}); ws.close(1001, "server shutdown"); } if (server.listening) await new Promise(resolve => server.close(resolve)); }
   return {server, wss, start, close, metrics, clients, rooms, config};
 }
 const isMain = process.argv[1] && new URL(`file://${process.argv[1].replaceAll("\\","/")}`).href === import.meta.url;
