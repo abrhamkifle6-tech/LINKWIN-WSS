@@ -6,6 +6,7 @@ This is a first integrated prototype for the user's confirmed analog hardware:
 - MAX9814 analog microphone on GPIO34
 - ESP32 internal DAC GPIO25 -> PAM8403 line/audio input
 - PTT button GPIO13 -> GND (active LOW)
+- Emergency transmit-stop button GPIO12 -> GND (active LOW)
 - Red LED GPIO15, green LED GPIO27 (each through a resistor)
 
 Transport: WSS/TLS over TCP 443. Audio: 8 kHz, signed PCM16 mono, 160 samples per 20 ms frame.

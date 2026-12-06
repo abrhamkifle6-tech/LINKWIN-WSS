@@ -326,9 +326,10 @@ void captureTask(void*) {
   bool primed = false;
   for (;;) {
     uint32_t n = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
-    // Never touch the microphone unless PTT is physically pressed and the
+    // Never touch the microphone unless the raw PTT is physically pressed and the
     // relay has granted the floor (txActive is asserted only then).
-    if (txStopPressed || !pttPressed || !txActive.load()) { primed = false; continue; }
+    const bool rawPttHeld = digitalRead(PIN_PTT) == LOW;
+    if (txStopPressed || !rawPttHeld || !pttPressed || !txActive.load()) { primed = false; continue; }
     if (n == 0) continue;
     if (n > 2) statCapOverruns += n - 1;                // ADC could not keep up with 16 kHz
     int32_t c = analogRead(PIN_MIC);
@@ -669,7 +670,8 @@ static void pumpPtt(uint32_t now) {
 }
 static void pumpTxAudio() {
   // Final safety interlock: a released PTT can never send buffered microphone audio.
-  if (txStopPressed || !pttPressed || !floorGranted || floorDenied) txActive.store(false);
+  // Final raw-GPIO interlock: a released switch can never put another frame on the wire.
+  if (txStopPressed || digitalRead(PIN_PTT) != LOW || !pttPressed || !floorGranted || floorDenied) txActive.store(false);
   if (!txActive.load()) { if (txRing.size()) txRing.flushConsumer(); return; }
   uint32_t avail = txRing.size();
   while (avail > TX_MAX_BACKLOG_FRAMES * FRAME_SAMPLES) {         // network stalled: keep latency bounded
@@ -760,16 +762,23 @@ void setup() {
 }
 
 void loop() {
-  static bool rawPressed = false, stablePressed = false;
+  static bool rawPressed = false, stablePressed = false, lastTxStop = false;
   static uint32_t changedAt = 0, lastStatus = 0;
   uint32_t now = millis();
 
   txStopPressed = digitalRead(PIN_TX_STOP) == LOW;
+  // Local safety interlock: stop capture immediately; do not wait for the relay.
+  if (txStopPressed) txActive.store(false, std::memory_order_relaxed);
+  if (txStopPressed != lastTxStop) { LOGF("[BTN] TX STOP %s raw GPIO12=%d\n", txStopPressed ? "PRESSED" : "RELEASED", digitalRead(PIN_TX_STOP)); lastTxStop = txStopPressed; }
   bool r = digitalRead(PIN_PTT) == LOW;
+  // Raw release is an immediate TX safety cut. Debouncing may delay the
+  // state transition, but it must never delay stopping microphone capture.
+  if (!r) txActive.store(false, std::memory_order_relaxed);
   if (r != rawPressed) { rawPressed = r; changedAt = now; }
   if (now - changedAt >= 25 && stablePressed != rawPressed) {          // 25 ms debounce
     stablePressed = rawPressed;
     pttPressed = stablePressed;
+    if (!pttPressed) txActive.store(false, std::memory_order_relaxed);
     LOGF("[BTN] PTT %s raw GPIO13=%d\n", stablePressed ? "DOWN" : "UP", digitalRead(PIN_PTT));
     rxFlushEpoch.fetch_add(1);                                         // drop stale playback on every transition
   }

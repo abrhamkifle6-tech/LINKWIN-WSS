@@ -193,6 +193,7 @@ export function createRelayServer(options = {}) {
       if (state.hasFloor) {
         const graceMs = config.floorIdleMs < DEFAULTS.floorIdleMs ? config.floorIdleMs : config.floorStartGraceMs;
         const firstAudioGraceExpired = now - state.floorGrantedAt > graceMs;
+        // If a radio crashes or loses its TX path, no stop packet arrives; silence reclaims the floor.
         const audioWentQuiet = state.lastAudioAt > 0 && now - state.lastAudioAt > config.floorIdleMs;
         if ((state.lastAudioAt === 0 && firstAudioGraceExpired) || audioWentQuiet) { counters.floorTimeouts++; release(ws, "audio_timeout"); }
         else if (now - state.floorGrantedAt > config.maxTalkMs) { counters.floorTimeouts++; release(ws, "max_talk_time"); }

@@ -7,6 +7,7 @@ This repository currently implements the existing classic ESP32 DevKit V1 analog
 | MAX9814 OUT | GPIO34 |
 | ESP32 DAC → PAM8403 input | GPIO25 |
 | PTT button to GND | GPIO13, `INPUT_PULLUP` |
+| Emergency transmit-stop button to GND | GPIO12, `INPUT_PULLUP`, active LOW |
 | Red LED | GPIO15 through resistor |
 | Green LED | GPIO27 through resistor |
 
@@ -16,7 +17,7 @@ The INMP441/MAX98357A I2S pinout in the newer written proposal is not the confir
 
 Install Espressif's **esp32** board package and select **ESP32 Dev Module**. The sketch targets Arduino-ESP32 3.3.x (the project was authored against 3.3.12). Install the Links2004/Markus Sattler **WebSockets** library, recommended 2.7.2.
 
-Edit only local configuration constants in `LINKWIN_WSS_ESP32.ino`: Wi-Fi values, `DEVICE_TOKEN`, unique `DEVICE_ID`, and common `ROOM_ID`. The committed sketch already uses `linkwin-wss-1.onrender.com`, `/ws`, and TLS port 443. It synchronizes NTP time before TLS and uses a core-0 network task plus dedicated core-1 capture and playback tasks. Use a unique device ID per radio and the same room for radios that should talk.
+Edit only the private configuration in `secrets.h`: Wi-Fi values, `DEVICE_TOKEN`, a unique `LINKWIN_DEVICE_ID`, and the common `LINKWIN_ROOM_ID`. The committed sketch already uses `linkwin-wss-1.onrender.com`, `/ws`, and TLS port 443. It synchronizes NTP time before TLS and uses a core-0 network task plus dedicated core-1 capture and playback tasks. Use a unique device ID per radio and the same room for radios that should talk.
 
 ## TLS
 
