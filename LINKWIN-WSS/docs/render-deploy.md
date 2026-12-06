@@ -32,4 +32,4 @@ In another terminal request `http://localhost:10000/health`. Use the automated t
 
 ## Free-tier limitations
 
-The instance may sleep when idle, restart, and be subject to monthly instance-hour, bandwidth, and resource limits. Device heartbeats keep an active WebSocket session active, but do not provide an uptime guarantee. This single process keeps room/floor state only in memory; a restart disconnects all radios and clears state.
+The instance may sleep when idle, restart, and be subject to monthly instance-hour, bandwidth, and resource limits. Device heartbeats keep an active WebSocket session active, but do not provide an uptime guarantee. This single process is a stateless room bridge apart from connection membership; it forwards validated audio and PTT notices and does not own floor state. A restart disconnects all radios, which then reconnect automatically.

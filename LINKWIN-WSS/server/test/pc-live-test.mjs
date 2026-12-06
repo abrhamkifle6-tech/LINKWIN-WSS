@@ -62,15 +62,14 @@ async function register(client) {
 
 async function acquire(client) {
   sendJson(client, { type: "ptt", state: "start" });
-  const response = await waitFor(client, (m) => m.type === "floor" && (m.state === "granted" || m.state === "busy"));
-  if (response.state !== "granted") throw new Error(`${client.deviceId}: floor was busy`);
-  console.log(`${client.deviceId}: PTT granted`);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  console.log(`${client.deviceId}: local PTT announced`);
 }
 
 async function release(client) {
   sendJson(client, { type: "ptt", state: "stop" });
-  await waitFor(client, (m) => m.type === "floor" && m.state === "released");
-  console.log(`${client.deviceId}: PTT released`);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  console.log(`${client.deviceId}: local PTT released`);
 }
 
 function sequenceOf(frame) { return frame.readUInt32LE(4); }

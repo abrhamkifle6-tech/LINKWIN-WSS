@@ -6,7 +6,7 @@ The current repository targets the existing analog MAX9814/PAM8403 hardware. The
 - Authentication: HTTP `Authorization: Bearer DEVICE_TOKEN` during the WebSocket handshake
 - Text frames: UTF-8 JSON control messages
 - Binary frames: fixed-size little-endian PCM frames
-- One active transmitter per room; sender never receives its own audio
+- The Render service is a transparent room bridge; sender never receives its own audio. The ESP32s decide local PTT state.
 
 ## Control messages
 
@@ -16,7 +16,7 @@ Register once after every successful connection:
 {"type":"register","deviceId":"radio-a","room":"default"}
 ```
 
-IDs are 1–32 characters matching `[A-Za-z0-9_-]+`. If a second connection registers the same device ID and room, the newest connection replaces the old one and any held floor is released.
+IDs are 1–32 characters matching `[A-Za-z0-9_-]+`. The same device ID cannot be registered twice in one room.
 
 Heartbeat, every 10 seconds:
 
@@ -27,11 +27,11 @@ Heartbeat, every 10 seconds:
 PTT start/stop:
 
 ```json
-{"type":"ptt","state":"start","id":17}
-{"type":"ptt","state":"stop","id":18}
+{"type":"ptt","state":"start"}
+{"type":"ptt","state":"stop"}
 ```
 
-The optional numeric `id` is echoed in `floor` replies. A `stop` always receives a `floor/released` acknowledgement, even if that connection did not hold the floor. A busy reply includes the current holder deviceId. Heartbeat acknowledgements include `holder` and `youHaveFloor` for resynchronization. Server-initiated revocations omit `id` and include their `reason`. Malformed JSON, invalid identities, unauthorized PTT, invalid frames, and strict control violations receive an error and close the connection; heartbeat/PTT bursts are dropped softly.
+The bridge forwards `ptt` start/stop notices to room peers with the sender device ID; it does not grant, deny, or revoke a floor. The ESP32 immediately gates its own microphone from its physical PTT. Heartbeats receive an acknowledgement, and presence notices are broadcast. Malformed JSON, invalid identities, invalid frames, and excessive malformed traffic receive errors.
 
 ## Binary audio frame
 
@@ -45,4 +45,4 @@ Every frame is exactly **332 bytes** and represents 20 ms of audio:
 | 10 | 2 | sample rate, uint16 LE, exactly `8000` |
 | 12 | 320 | 160 signed PCM16 little-endian mono samples |
 
-The relay validates magic, exact size, sample count, and sample rate before forwarding, requires an increasing uint32 sequence (with wraparound), and accepts audio only from the registered floor holder. Audio uses an independent token bucket with a 75-frame/second refill rate and a 100-frame burst (normal operation is 50 frames/second); control traffic is limited to 30 messages per 10 seconds. Receiver buffering is bounded, so overloaded receivers may drop frames rather than consume unbounded memory. WSS encrypts transport, but this is not end-to-end encryption: the relay can access audio.
+The bridge validates magic, exact size, sample count, and sample rate before forwarding. It accepts audio from any registered radio in the room because floor ownership is local to the ESP32s. Audio uses an independent token bucket to protect the service; control traffic is soft-limited for PTT and heartbeat messages. Receiver buffering is bounded, so overloaded receivers may drop frames rather than consume unbounded memory. WSS encrypts transport, but this is not end-to-end encryption: the bridge can access audio.

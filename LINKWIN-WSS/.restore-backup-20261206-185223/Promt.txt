@@ -1,0 +1,361 @@
+# LINKWIN-WSS — Complete Bug Fix, Integration, and Verification Task
+
+You are working on my existing **LINKWIN-WSS** project, an ESP32-based, internet-connected, half-duplex Push-to-Talk (PTT) walkie-talkie system.
+
+**GitHub repository:** https://github.com/abrhamkifle6-tech/LINKWIN-WSS
+
+**Render deployment:** https://linkwin-wss-1.onrender.com
+
+Your task is to **fix all identified defects, complete missing integration logic, improve reliability, and verify the entire implementation**. Work directly in the existing repository.
+
+Do not recreate the project, replace the architecture unnecessarily, or provide only explanations. Implement the fixes in actual source files, execute available tests, and report the results.
+
+## 1. Start with a complete repository audit
+
+Read every relevant file, particularly:
+
+- `server/src/server.js`
+- `server/test/relay.test.js` and other existing tests
+- `server/package.json`
+- `server/package-lock.json`
+- `firmware/LINKWIN_WSS_ESP32/LINKWIN_WSS_ESP32.ino`
+- `firmware/LINKWIN_WSS_ESP32/root_ca.h`
+- `render.yaml`
+- Existing README and protocol/deployment documentation
+
+Inspect the latest actual code rather than relying exclusively on this prompt. Confirm whether the issues described below still exist before changing them.
+
+Preserve the existing directory structure and working Render deployment configuration unless a change is demonstrably necessary.
+
+## 2. Critical fix: Audio rate limiter disconnects transmitting radios
+
+The previous code review found that the backend uses limits equivalent to:
+
+```javascript
+maxMessagesPerWindow: 120,
+messageWindowMs: 10000
+```
+
+The rate limiter counts binary audio frames together with control messages.
+
+However, the current audio protocol transmits one frame approximately every 20 ms, equivalent to **50 frames per second**.
+
+That means a continuously transmitting radio can reach the message limit after approximately 2.4 seconds.
+
+**Required implementation:**
+
+1. Separate control-message and audio-frame rate limiting.
+2. Allow normal sustained 50-frame-per-second audio transmission.
+3. Permit reasonable short bursts without allowing unbounded resource consumption.
+4. Keep strict limits on registration attempts, malformed messages, and control-message flooding.
+5. Only accept audio from authenticated, registered clients currently holding the PTT floor.
+6. Validate incoming audio frame lengths and header fields.
+7. Introduce bounded WebSocket send buffering and backpressure protection.
+8. Handle slow receivers without destabilizing the relay.
+9. Ensure rate-limiter state and buffers are cleaned up on disconnection.
+10. Make rate limits configurable with safe defaults.
+
+**Mandatory regression test:** Simulate at least 30 seconds of continuous audio transmission at 50 frames per second. Verify that the sending radio remains connected, the receiving radio obtains valid frames, and no unrelated room receives audio.
+
+## 3. Preserve one consistent audio protocol
+
+The currently established hardware/protocol baseline is:
+
+| Property | Value |
+|---|---|
+| Sample rate | 8,000 Hz |
+| Encoding | Signed PCM16 little-endian |
+| Channels | Mono |
+| Samples per frame | 160 |
+| Frame duration | 20 ms |
+| Header size | 12 bytes |
+| Audio payload | 320 bytes |
+| Total frame | 332 bytes |
+| Magic bytes | `LWA1` |
+
+The header contains:
+
+- Bytes 0–3: `LWA1`
+- Bytes 4–7: uint32 sequence number, little-endian
+- Bytes 8–9: uint16 sample count, little-endian
+- Bytes 10–11: uint16 sample rate, little-endian
+- Bytes 12–331: signed PCM16LE audio samples
+
+Inspect both the firmware and server and ensure they use the same constants.
+
+Move duplicated protocol definitions into maintainable shared constants or equivalent clearly synchronized definitions.
+
+Do not silently change the system to 16 kHz or 512 samples per frame. The existing analog hardware must remain supported.
+
+Add automated tests for invalid headers, incorrect frame sizes, incorrect sample rates, invalid sample counts, sequence handling, and malformed frames.
+
+## 4. Critical fix: Secure ESP32 WSS connectivity
+
+The previously reviewed firmware contained placeholders for:
+
+```cpp
+WS_HOST = "YOUR-SERVICE.onrender.com"
+```
+
+and a placeholder device token.
+
+The `root_ca.h` file also contained:
+
+```text
+PASTE_TRUSTED_ROOT_CA_PEM_HERE
+```
+
+**Required implementation:**
+
+- Configure the actual hostname `linkwin-wss-1.onrender.com`.
+- Keep the WebSocket path `/ws` and TLS port 443.
+- Implement secure device credential configuration without committing real tokens.
+- Ensure the firmware uses the same authentication scheme as the Node.js server.
+- Implement valid TLS certificate-chain verification.
+- Synchronize the ESP32 clock using NTP before TLS certificate validation where required.
+- Document how to obtain and configure the correct trusted CA for the deployed endpoint.
+- Do not disable TLS verification with `setInsecure()`.
+- Do not embed private keys or publish passwords and tokens.
+- Make certificate, Wi-Fi, and authentication configuration errors visible through useful Serial Monitor diagnostics.
+- Retry connections with bounded exponential backoff and jitter.
+- Restore registration and heartbeat handling after reconnection.
+
+Use secure configuration defaults. When a real deployment-specific value cannot be safely determined, provide a clearly documented local configuration mechanism rather than inserting a fabricated credential or certificate.
+
+## 5. ESP32 hardware requirements — do not change the hardware
+
+The existing physical prototype uses:
+
+| Component | ESP32 connection |
+|---|---|
+| Board | DOIT ESP32 DEVKIT V1 |
+| Microphone | MAX9814 |
+| Microphone output | GPIO34 |
+| Audio output | Internal DAC GPIO25 |
+| Speaker amplifier | PAM8403 |
+| PTT button | GPIO13 to GND |
+| Red LED | GPIO15 |
+| Green LED | GPIO27 |
+
+Arduino framework: **ESP32 Arduino Core 3.3.6**.
+
+The PTT button is active LOW using `INPUT_PULLUP`.
+
+Do not substitute an INMP441, MAX98357A, or other component. Do not replace the confirmed analog audio wiring with an I2S microphone/amplifier design.
+
+Verify the correct ESP32 ADC and DAC APIs for Arduino Core 3.3.6. Respect the classic ESP32 hardware limitations and avoid using unsupported or deprecated APIs without compatibility verification.
+
+## 6. Critical fix: Reliable audio capture and playback
+
+The previous firmware review identified that the main Arduino loop handles WebSocket processing, microphone capture, and audio playback together.
+
+This can cause timing interruptions, audio gaps, stuttering, and packet loss.
+
+Refactor the firmware to use a reliable multitasking architecture appropriate for a dual-core classic ESP32.
+
+**Required implementation:**
+
+1. Separate network processing from real-time audio capture/playback.
+2. Use FreeRTOS tasks when appropriate, with explicitly assigned priorities and core affinity based on measured behavior.
+3. Use bounded, thread-safe queues or ring buffers.
+4. Maintain an 8 kHz sample cadence as accurately as supported by the analog hardware.
+5. Use appropriate ESP32 timing facilities rather than relying on blocking delays in the networking task.
+6. Implement an incoming audio jitter buffer.
+7. Handle buffer underflow and overflow gracefully.
+8. Discard stale audio after reconnection or PTT mode changes.
+9. Prevent playback while local PTT is transmitting.
+10. Avoid microphone transmission until the server grants the PTT floor.
+11. Stop transmission immediately when PTT is released.
+12. Handle received audio while the device is not transmitting.
+13. Avoid race conditions, task starvation, heap fragmentation, and watchdog resets.
+14. Add frame counters, drop counters, and useful latency/jitter diagnostics.
+15. Avoid excessive Serial logging in timing-critical audio paths.
+
+The firmware must preserve the current PCM16 transport even though the classic ESP32 internal DAC outputs 8-bit analog values.
+
+Implement the best practical audio scheduling possible with the existing hardware and clearly document any remaining fidelity limitations.
+
+## 7. Server authentication and PTT correctness
+
+Review and correct these behaviors:
+
+- Reject connections without a valid Bearer token.
+- Reject malformed and duplicated device registrations.
+- Prevent unauthorized room changes.
+- Prevent audio transmission without the PTT floor.
+- Reject or safely ignore malformed control messages.
+- Permit only one transmitting radio per room.
+- Ensure other rooms are isolated.
+- Return consistent floor-granted, floor-busy, floor-released, and channel-available messages.
+- Release the floor when the device disconnects unexpectedly.
+- Release the floor when an appropriate timeout condition occurs.
+- Prevent stale or disconnected clients from retaining room ownership.
+- Handle repeated PTT presses and releases idempotently.
+- Prevent blocked receivers from causing unbounded memory growth.
+- Ensure registration and cleanup do not leave stale device identities.
+
+For extended PTT sessions, ensure heartbeat and floor-ownership behavior do not interrupt legitimate continuous speech.
+
+## 8. Automatic reconnection and fault recovery
+
+Implement and test:
+
+- Initial Wi-Fi connection.
+- Wi-Fi loss and reconnection.
+- WebSocket disconnection and reconnection.
+- Temporary Render service unavailability.
+- Render cold starts and restarts.
+- Reauthentication and registration after reconnection.
+- Heartbeat scheduling.
+- Stale-client detection.
+- PTT state synchronization after reconnection.
+- Audio buffer reset following transport interruption.
+- Safe recovery from failed TCP/TLS handshakes.
+
+The device must never become permanently stuck in a disconnected state merely because the server temporarily sleeps or restarts.
+
+Document that Render Free does not guarantee uninterrupted uptime.
+
+## 9. Expand automated integration tests
+
+Retain existing tests and fix any failing ones.
+
+Implement tests covering:
+
+1. HTTP `/`, `/health`, and `/metrics`.
+2. Successful WebSocket authentication.
+3. Rejection of invalid and missing tokens.
+4. Device registration.
+5. Duplicate device prevention.
+6. Room isolation.
+7. PTT floor acquisition.
+8. Busy-channel behavior.
+9. Floor release and subsequent acquisition.
+10. Valid audio forwarding.
+11. Sender exclusion.
+12. Invalid audio header rejection.
+13. Malformed JSON and invalid control messages.
+14. Audio without floor ownership.
+15. Sustained 30-second transmission at 50 frames/second.
+16. Control-message flooding.
+17. WebSocket backpressure.
+18. Unexpected client disconnections.
+19. Heartbeat timeout.
+20. Graceful shutdown.
+21. Reconnection with the same device ID after the previous session ends.
+22. Multiple simultaneous receivers in one room.
+
+Tests must verify actual behavior through WebSocket connections, not just mock individual functions.
+
+Use Node.js `node:test` and ensure:
+
+```powershell
+npm test
+```
+
+discovers and executes real tests.
+
+## 10. Validate the build and dependencies
+
+Inside `server/`, run:
+
+```powershell
+npm ci
+npm test
+npm audit
+```
+
+Confirm the installed `ws` package version and verify that its dependency resolution contains no known reported vulnerabilities.
+
+Keep Node.js version configuration consistent between Render and local development.
+
+For ESP32 firmware, compile using the ESP32 Arduino 3.3.6 toolchain if available. If Arduino CLI or the board package is unavailable, document the exact commands to execute locally.
+
+Do not claim firmware compilation or hardware tests succeeded unless they were actually performed.
+
+## 11. Update documentation
+
+Update:
+
+- Root README.
+- WebSocket protocol specification.
+- Render deployment guide.
+- Arduino IDE installation and upload guide.
+- Hardware wiring guide.
+- TLS certificate configuration.
+- Two-radio setup instructions.
+- Troubleshooting guide.
+- Test and verification documentation.
+
+Use the existing deployment URL throughout:
+
+`https://linkwin-wss-1.onrender.com`
+
+For the firmware, use:
+
+`wss://linkwin-wss-1.onrender.com/ws`
+
+Document setting the actual `DEVICE_TOKEN` securely through Render's environment settings and local firmware configuration.
+
+Do not introduce unnecessary paid services or paid hardware dependencies.
+
+## 12. Final end-to-end validation
+
+The expected operational flow is:
+
+1. Radio A connects to Wi-Fi.
+2. Radio B connects to another Wi-Fi network.
+3. Both establish secure WSS connections to Render.
+4. Both authenticate successfully.
+5. Both register in the same room using unique device IDs.
+6. Radio A presses PTT.
+7. The server grants the transmission floor.
+8. Radio A captures microphone audio.
+9. Audio frames are sent continuously to Render.
+10. Render forwards them to Radio B.
+11. Radio B plays the audio through its PAM8403 amplifier.
+12. Radio A releases PTT.
+13. Radio B presses PTT and receives the floor.
+14. Radio B speaks and Radio A receives audio.
+15. Both radios recover automatically from temporary disconnections.
+
+The server-side simulation must verify the corresponding functionality. Physical acceptance requires actual hardware testing.
+
+## 13. Strict implementation instructions
+
+- Implement changes directly, not just describe them.
+- Do not introduce placeholder domain handlers or fake implementations.
+- Do not remove existing working features.
+- Do not change hardware pin assignments.
+- Do not introduce incompatible audio protocols.
+- Do not disable security checks.
+- Do not commit secrets.
+- Avoid unnecessary dependencies.
+- Keep the code clean, modular, readable, and maintainable.
+- Add regression tests for every confirmed defect.
+- Run the tests after making the changes.
+- Fix failures rather than ignoring them.
+- Do not automatically push commits or trigger production redeployments without my approval.
+- Do not claim success for tests that were not executed.
+- Do not stop at a planning or analysis phase; complete every implementation step that can be performed in the current repository and environment.
+
+## 14. Required final report
+
+After completing the work, provide:
+
+1. The defects confirmed during inspection.
+2. The exact files changed.
+3. The implementation fixes made.
+4. The final audio protocol.
+5. Automated test counts and actual results.
+6. Dependency audit results.
+7. Firmware compile results.
+8. Remaining hardware-only verification steps.
+9. Exact Git commands to commit and push.
+10. Exact Render redeployment procedure.
+11. Arduino firmware configuration and upload procedure.
+12. Remaining known issues, if any.
+
+**Acceptance criteria:** The Node.js relay must support sustained audio transmission without disconnecting legitimate radio clients. Both devices must use the same protocol, authenticate over secure WSS, observe correct PTT floor arbitration, and recover from disconnections. The server must pass real automated integration tests. The ESP32 firmware must be compile-compatible with the specified hardware and Arduino framework, with physical audio operation separately verified on the two radios.
+
+Complete the implementation rather than stopping at a list of suggestions.

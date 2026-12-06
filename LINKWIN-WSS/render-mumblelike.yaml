@@ -1,0 +1,14 @@
+﻿services:
+  - type: web
+    name: linkwin-mumblelike-relay
+    runtime: node
+    plan: free
+    rootDir: server-mumblelike
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      - key: DEVICE_TOKEN
+        sync: false
