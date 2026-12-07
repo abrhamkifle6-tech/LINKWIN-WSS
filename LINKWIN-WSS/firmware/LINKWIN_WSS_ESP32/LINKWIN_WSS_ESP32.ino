@@ -741,8 +741,8 @@ void loop() {
 
   if (now - lastStatus >= 5000) {
     lastStatus = now;
-    LOGF("[STATUS] up=%lus wifi=%d wss=%d reg=%d floor=%d ptt=%d txstop=%d denied=%d tx=%lu rx=%lu gaps=%lu plc=%lu late=%lu rxdrop=%lu underrun=%lu txdrop=%lu capovr=%lu reconn=%lu hardrst=%lu RSSI=%ld heap=%lu maxblk=%lu\n",
-      (unsigned long)(now / 1000), wifiOk, wsConnected, registered, floorGranted, pttPressed, txStopPressed, floorDenied,
+    LOGF("[STATUS] up=%lus wifi=%d wss=%d reg=%d floor=%d txact=%d remote=%d ptt=%d txstop=%d denied=%d tx=%lu rx=%lu gaps=%lu plc=%lu late=%lu rxdrop=%lu underrun=%lu txdrop=%lu capovr=%lu reconn=%lu hardrst=%lu RSSI=%ld heap=%lu maxblk=%lu\n",
+      (unsigned long)(now / 1000), wifiOk, wsConnected, registered, floorGranted, txActive.load(), remotePttActive, pttPressed, txStopPressed, floorDenied,
       (unsigned long)statTxFrames, (unsigned long)statRxFrames, (unsigned long)statRxGaps, (unsigned long)statPlc, (unsigned long)statRxLate,
       (unsigned long)statRxDrops, (unsigned long)isrUnderruns, (unsigned long)statTxDrops, (unsigned long)statCapOverruns,
       (unsigned long)statReconnects, (unsigned long)statHardResets, wifiOk ? (long)WiFi.RSSI() : 0L,
